@@ -10,6 +10,10 @@ All notable changes to this project will be documented in this file.
 
 - RoPE rotates the queries and the keys of a layer where they lie instead of concatenating them first, one copy of both less per layer. Byte-identical; the first token of a prompt of about two thousand tokens arrives 1% sooner on Qwen3-0.6B IQ4_XS (560 to 556 ms) and 2-3% sooner on Qwen2.5-1.5B Q4_K_M (826 to 805 ms).
 
+### Dependencies
+
+- `url` 2.5.8 to 2.5.9 and `form_urlencoded` 1.2.2 to 1.2.3, for RUSTSEC-2026-0592 (stack overflow in `Url::origin()` on nested `blob:` URLs), which the engine reaches only through `reqwest`.
+
 ## 0.1.2 (2026-11-15)
 
 A patch for answers that depended on something other than the prompt. A prompt longer than a model's sliding window, a long prompt on a hybrid GatedDeltaNet model and any prompt on a GGUF with float weights could get different logits alone, from the prefix cache and in a batch; each now gets the same bits in all three, and the float GGUF files decode twice as fast for it. A model that thinks without being asked returns its reasoning instead of an empty answer, a chat template with a `generation` block compiles, and `pull` tells apart two builds of one quantization. The gate was three sweeps of the 66 checkpoints against 0.1.1, with new scenarios that repeat and repack long prompts: no runtime defect and nothing worse than 0.1.1 in the last one.

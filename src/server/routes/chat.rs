@@ -1631,7 +1631,7 @@ fn fold_tool_turns(messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
 /// the templates that end in `<think>` (DeepSeek-R1 distills, whatever the
 /// request asked) and gemma-4's after a tool result do, so the reply starts
 /// with reasoning before any marker.
-fn prompt_opens_thinking(prompt: &str) -> bool {
+pub fn prompt_opens_thinking(prompt: &str) -> bool {
     let prompt = prompt.trim_end();
     prompt.ends_with("<think>") || prompt.ends_with("<|channel>thought")
 }

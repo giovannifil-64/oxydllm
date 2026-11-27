@@ -1054,12 +1054,15 @@ enum TokenRole {
 
 /// Splits a reasoning model's stream into its thought channel and its answer.
 ///
-/// A model that reasons has the channel opened for it by the chat template and
-/// closes it with a marker of its own, so the split is a matter of watching for
-/// that marker rather than of parsing text. The terminal dims the reasoning and
+/// A model that reasons has the channel opened for it by the chat template or
+/// opens it with a marker of its own, and closes it with another, so the split
+/// is a matter of watching for the markers rather than of parsing text. A
+/// model whose template only mentions reasoning (Granite 3.3) and that answers
+/// without a marker is all answer. The terminal dims the reasoning and
 /// keeps it out of the conversation, which is what `ollama run` shows and what
 /// the HTTP path already does by routing it to `reasoning_content`.
 struct ThoughtChannel {
+    watching: bool,
     inside: bool,
     naming: bool,
     start: Option<u32>,
@@ -1067,11 +1070,12 @@ struct ThoughtChannel {
 }
 
 impl ThoughtChannel {
-    /// Watches the channel a template has opened, or nothing when the model
-    /// does not reason.
-    fn new(tokenizer: &Tokenizer, opened: bool) -> Self {
+    /// Watches for the channel of a model that reasons, already inside it
+    /// when the prompt has opened it, or for nothing when the model does not.
+    fn new(tokenizer: &Tokenizer, watching: bool, opened: bool) -> Self {
         Self {
-            inside: opened,
+            watching,
+            inside: watching && opened,
             naming: false,
             start: tokenizer
                 .special_token_id("<think>")
@@ -1083,15 +1087,20 @@ impl ThoughtChannel {
     }
 
     fn classify(&mut self, tokenizer: &Tokenizer, token: u32) -> TokenRole {
-        if !self.inside {
+        if !self.watching {
             return TokenRole::Answer;
         }
         let raw = tokenizer.decode_with_special(&[token]).unwrap_or_default();
         if self.start == Some(token) || raw.contains("<think>") || raw.contains("<|channel>") {
+            self.inside = true;
             self.naming = true;
             return TokenRole::Marker;
         }
+        if !self.inside {
+            return TokenRole::Answer;
+        }
         if self.end == Some(token) || raw.contains("</think>") || raw.contains("<channel|>") {
+            self.watching = false;
             self.inside = false;
             self.naming = false;
             return TokenRole::ThoughtEnd;
@@ -1305,7 +1314,8 @@ fn run_interactive(args: &RunArgs) -> anyhow::Result<()> {
         let mut answer = IncrementalDecoder::new();
         let mut stream_buffer = String::new();
         let mut hit_text_stop = false;
-        let mut channel = ThoughtChannel::new(&tokenizer, thinking);
+        let mut channel =
+            ThoughtChannel::new(&tokenizer, thinking, server::prompt_opens_thinking(&prompt));
         let mut thought_ids: Vec<u32> = Vec::new();
         let mut thought = IncrementalDecoder::new();
         while engine.has_pending_work() && !hit_text_stop {
@@ -1386,7 +1396,7 @@ fn run_interactive(args: &RunArgs) -> anyhow::Result<()> {
             print!("{}", stream_buffer);
             response_text.push_str(&stream_buffer);
         }
-        println!("\n");
+        println!("{undim}\n");
 
         messages.push(ChatMessage {
             role: "assistant".to_string(),

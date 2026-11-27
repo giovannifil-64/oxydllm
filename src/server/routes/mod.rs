@@ -8,7 +8,7 @@ mod metrics;
 mod stop_scan;
 mod types;
 
-pub use chat::apply_chat_template;
+pub use chat::{apply_chat_template, prompt_opens_thinking};
 pub use engine_loop::engine_loop;
 #[cfg(test)]
 pub(crate) use engine_loop::test_support;

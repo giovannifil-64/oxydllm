@@ -10,6 +10,10 @@ All notable changes to this project will be documented in this file.
 
 - RoPE rotates the queries and the keys of a layer where they lie instead of concatenating them first, one copy of both less per layer. Byte-identical; the first token of a prompt of about two thousand tokens arrives 1% sooner on Qwen3-0.6B IQ4_XS (560 to 556 ms) and 2-3% sooner on Qwen2.5-1.5B Q4_K_M (826 to 805 ms).
 
+### Reliability and Correctness
+
+- `oxydllm run` shows and keeps the answer of a model whose template mentions reasoning but that answers without a thinking marker. Granite 3.3 had every reply printed dimmed after `Thinking...`, the dimming leaked into the next prompt, and the reply was left out of the conversation, so the model forgot each turn. The channel now starts inside a thought only when the prompt has opened one, as the HTTP path already does, and the terminal's colour is restored at the end of each reply.
+
 ### Dependencies
 
 - `url` 2.5.8 to 2.5.9 and `form_urlencoded` 1.2.2 to 1.2.3, for RUSTSEC-2026-0592 (stack overflow in `Url::origin()` on nested `blob:` URLs), which the engine reaches only through `reqwest`.

@@ -18,12 +18,20 @@
 use crate::common::gguf_header::type_name;
 use std::collections::BTreeMap;
 
-/// Quantizations the engine decodes: the ones candle names, and the
-/// importance-quantized ones this crate's own kernels read. Numbers are the
+/// Quantizations every build decodes, the ones candle names. Numbers are the
 /// ggml type ids.
-const SUPPORTED_TYPES: &[u32] = &[
-    0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 20, 21, 23, 30,
-];
+const SUPPORTED_TYPES: &[u32] = &[0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 30];
+
+/// The importance-quantized types (IQ4_NL, IQ3_S, IQ4_XS), which this crate's
+/// own kernels read and only Metal has: a CUDA or CPU build downloaded such a
+/// file whole and refused it at load.
+const METAL_ONLY_TYPES: &[u32] = &[20, 21, 23];
+
+/// Whether this build decodes a tensor of ggml type `dtype`.
+fn decodes(dtype: u32) -> bool {
+    SUPPORTED_TYPES.contains(&dtype)
+        || (cfg!(feature = "metal") && METAL_ONLY_TYPES.contains(&dtype))
+}
 
 /// What a file holds, tensor by tensor, as the header states it.
 ///
@@ -252,7 +260,7 @@ pub fn inspect_header(bytes: &[u8]) -> HeaderVerdict {
         let (Some(dtype), Some(_offset)) = (c.u32(), c.u64()) else {
             return HeaderVerdict::Unknown;
         };
-        if !SUPPORTED_TYPES.contains(&dtype) {
+        if !decodes(dtype) {
             *offenders.entry(type_name(dtype)).or_default() += 1;
         }
         composition.add(&name, dtype);
@@ -530,6 +538,7 @@ mod tests {
     /// make a file loadable, so a mixed-precision build that uses only them
     /// beside the K-quants is not turned away. unsloth's UD-Q4_K_M files hold
     /// exactly these three.
+    #[cfg(feature = "metal")]
     #[test]
     fn the_importance_types_the_engine_decodes_load() {
         let v = inspect_header(&header(&[23, 20, 21, 12, 14]));
@@ -539,6 +548,23 @@ mod tests {
             Some("5 tensors: IQ3_S 1, IQ4_NL 1, IQ4_XS 1, Q4_K 1, Q6_K 1")
         );
         assert!(v.refusal().is_none());
+    }
+
+    /// Contract: a build without the Metal kernels refuses a file holding an
+    /// importance-quantized tensor from its header, before the download.
+    ///
+    /// 0.1.2 on CUDA pulled Qwen3-0.6B IQ4_XS whole and answered 500 at load
+    /// with "tensor type IQ4_XS is decoded on Metal only".
+    #[cfg(not(feature = "metal"))]
+    #[test]
+    fn the_importance_types_are_refused_without_metal() {
+        match inspect_header(&header(&[23, 20, 21, 12, 14])) {
+            HeaderVerdict::Unreadable { offenders, .. } => {
+                assert_eq!(offenders.len(), 3, "{offenders:?}");
+                assert_eq!(offenders.get("IQ4_XS"), Some(&1));
+            }
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
     }
 
     /// Contract: a file the runtime cannot serve is refused from its header,

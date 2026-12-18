@@ -155,6 +155,29 @@ detect_cuda_target() {
     return 0
 }
 
+# Warns when the CUDA 13 runtime libraries the CUDA builds link against are
+# not on this machine: the binary would stop at start with "error while
+# loading shared libraries".
+check_cuda_runtime() {
+    missing=""
+    for lib in libcublas.so.13 libcudart.so.13 libcurand.so.10; do
+        if available ldconfig && ldconfig -p 2>/dev/null | grep -q "${lib}"; then
+            continue
+        fi
+        if ls /usr/local/cuda*/lib64/"${lib}" /usr/local/cuda*/targets/*/lib/"${lib}" >/dev/null 2>&1; then
+            continue
+        fi
+        missing="${missing} ${lib}"
+    done
+    if [ -z "${missing}" ]; then
+        return 0
+    fi
+    warn "CUDA 13 runtime libraries not found:${missing}"
+    warn "The CUDA build will not start without them. With NVIDIA's apt repository configured:"
+    warn "  sudo apt-get install libcublas-13-2 cuda-cudart-13-2 libcurand-13-2"
+    warn "If they install under /usr/local/cuda-13.2, add /usr/local/cuda-13.2/lib64 to LD_LIBRARY_PATH."
+}
+
 install_systemd_service() {
     if ! available systemctl; then
         warn "systemd not found. The server was installed but not configured as a service."
@@ -464,6 +487,10 @@ case "${OS}" in
     *)
         err "Unsupported OS: ${OS}"
         ;;
+esac
+
+case "${PLATFORM}" in
+    *-cuda-*) check_cuda_runtime ;;
 esac
 
 # Most-recent release tag of any kind (pre-release included), excluding the

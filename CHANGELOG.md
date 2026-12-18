@@ -20,6 +20,10 @@ All notable changes to this project will be documented in this file.
   - A float safetensors checkpoint runs in F32 when its widened weights take no more than half the card. In BF16 the products go through cuBLAS, which rounds differently with the number of rows, so a greedy answer followed how much of the prompt the prefix cache already held: Qwen2.5-1.5B gave one prompt three answers, one of them with doubled words. In F32 it gives one, the answer Metal gives, also under four concurrent requests, at 41 tok/s instead of 61 and twice the memory. A heavier checkpoint keeps BF16 and the dependence; the load log says which dtype was chosen. Packed-integer checkpoints and GGUF are unchanged.
   - Off Metal the attention softmax of a half-precision row is computed in F32 and rounded once, as the Metal kernel does. Summed in BF16 the denominator stops growing at 256 times a term.
 
+- `oxydllm pull` on a build without Metal refuses a GGUF holding importance-quantized tensors (IQ4_XS, IQ4_NL, IQ3_S) from its header. Their kernels exist on Metal only, and a CUDA or CPU build downloaded the file whole and then answered 500 at load.
+
+- The installer says when the CUDA 13 runtime libraries a CUDA build links against (`libcublas.so.13`, `libcudart.so.13`, `libcurand.so.10`) are missing, with the packages that provide them. On a machine with an older CUDA toolkit the binary stopped at start with `error while loading shared libraries`; the README states the requirement and what the first run on Ada Lovelace hardware established.
+
 ### Dependencies
 
 - `url` 2.5.8 to 2.5.9 and `form_urlencoded` 1.2.2 to 1.2.3, for RUSTSEC-2026-0592 (stack overflow in `Url::origin()` on nested `blob:` URLs), which the engine reaches only through `reqwest`.

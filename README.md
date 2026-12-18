@@ -210,6 +210,9 @@ If you prefer to manually download the installer, you can find the latest releas
 
 Pick by architecture (the compute-capability table above maps each one to its GPUs):
 
+> [!IMPORTANT]
+> The CUDA builds link against the CUDA 13 runtime (`libcublas.so.13`, `libcudart.so.13`, `libcurand.so.10`) and need an NVIDIA driver 570 or newer. An older CUDA toolkit on the machine does not provide them, and the binary then stops at start with `error while loading shared libraries`. With NVIDIA's apt repository configured, `sudo apt-get install libcublas-13-2 cuda-cudart-13-2 libcurand-13-2` adds them beside whatever is installed; if they land under `/usr/local/cuda-13.2`, put `/usr/local/cuda-13.2/lib64` on `LD_LIBRARY_PATH`. The installer script checks for them and says so.
+
 ##### x86_64
 - `oxydllm-linux-x86_64-cuda-ada.tar.gz`: Ada Lovelace (sm_89)
 - `oxydllm-linux-x86_64-cuda-hopper.tar.gz`: Hopper (sm_90)
@@ -488,7 +491,7 @@ The following options are shared between `start` and `run`:
 
 ## Platform and Compatibility
 
-Verified on macOS on Apple Silicon (M-series, Metal), where every checkpoint in the tables above was run through the regression sweep; the reference machine is an M5 with 24 GB. CUDA compiles in CI and is unverified at runtime (see CUDA Status below). The CPU path serves the unit tests and small models and is not a performance target.
+Verified on macOS on Apple Silicon (M-series, Metal), where every checkpoint in the tables above was run through the regression sweep; the reference machine is an M5 with 24 GB. CUDA was first run on real hardware in December 2026, on the Ada Lovelace generation only; the other generations compile in CI and are unverified at runtime (see CUDA Status below). The CPU path serves the unit tests and small models and is not a performance target.
 
 The OpenAI-compatible request and response shapes, the model registry (`~/.oxydllm/models/.oxydllm_registry.json`) and the configuration files are kept backward-compatible across 0.x releases on a best-effort basis: a newer binary reads what an older one wrote, reconciles the registry with what is on disk and prunes stale entries, and any change that breaks a client or a config gets a BREAKING section in the changelog. Those formats and a written deprecation policy freeze at 1.0.
 
@@ -520,7 +523,15 @@ The E2E sweep labels every failure as runtime, model or budget, and a release sh
 CUDA is currently a functional compatibility path, not a performance-tuned backend.
 
 > [!WARNING]
-> The CUDA path has not been tested on real NVIDIA hardware. Builds are CI-verified (compile + CPU tests only). Runtime correctness and performance on actual GPUs are unvalidated.
+> The CUDA path has been run on real hardware on one generation only: Ada Lovelace (RTX 4000 Ada 20 GB and RTX 2000 Ada 16 GB, December 2026). Hopper, Blackwell and Thor builds are CI-verified (compile + CPU tests only) and unvalidated on actual GPUs.
+
+What that run established, on a small set of checkpoints and short prompts:
+
+- Dense safetensors, FP8, AWQ, GPTQ and GGUF K-quant checkpoints, the hybrid Qwen3.5 family, OLMoE and both embedding families load and answer; decode ran at 27 to 60 tok/s on the 20 GB card.
+- 0.1.2 and earlier size the KV cache from the host's RAM instead of the card's memory, do not run FP8 checkpoints, and can give a dense BF16 checkpoint different greedy answers according to what the prefix cache holds. These are corrected after 0.1.2.
+- A float safetensors checkpoint runs in F32 when its widened weights take no more than half the card, which makes its greedy answers independent of batching and of the prefix cache at about two thirds of the BF16 speed. A heavier one runs in BF16, where an answer can still differ between a first and a repeated request or under concurrency: the batch invariance listed under Features is a Metal property.
+- The importance-quantized GGUF types (IQ4_XS, IQ4_NL, IQ3_S) are decoded on Metal only.
+- Not measured: long contexts, prefill throughput, structured output, tools.
 
 - Build/runtime support is available via `--features cuda`.
 - Core model execution works, but the CUDA path currently relies mostly on Candle generic kernels.

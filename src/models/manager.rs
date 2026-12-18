@@ -368,6 +368,7 @@ impl ModelManager {
             save_registry(&models_dir, &registry);
         }
         let is_cpu = cuda_devices.is_empty();
+        crate::common::paged::set_cuda_ordinal(cuda_devices.first().copied().unwrap_or(0));
         let kv_total = detect_system_kv_budget(memory_budget_bytes, is_cpu);
         tracing::info!(
             kv_cache_budget_gb = round_2(gb(kv_total)),

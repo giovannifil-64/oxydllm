@@ -67,8 +67,13 @@ impl GlobalKvBudget {
 /// This is only the cross-model ceiling. A single model's share is additionally
 /// capped against its own weights by [`safe_model_kv_ceiling`], since the
 /// weights and the KV pool come out of the same memory.
+///
+/// A CUDA build asks the card whatever `is_cpu` says: the server derives the
+/// flag from `--devices`, which is empty when the card is picked by default.
 pub fn detect_system_kv_budget(memory_budget_bytes: Option<usize>, is_cpu: bool) -> usize {
-    if !is_cpu && let Some(budget) = device_working_set_bytes() {
+    if (!is_cpu || cfg!(feature = "cuda"))
+        && let Some(budget) = device_working_set_bytes()
+    {
         let room = match available_memory_bytes() {
             Some(free) => budget.min(free),
             None => budget,
@@ -143,7 +148,11 @@ const MIN_USEFUL_KV: usize = 1 << 30;
 ///
 /// Called at startup so the figure every later decision rests on describes an
 /// idle machine rather than one halfway through reading a checkpoint.
+///
+/// Only where the reading is the host's: a card's free memory is read when the
+/// first budget is computed, after [`set_cuda_ordinal`] has named the card.
 pub fn prime_memory_reading() {
+    #[cfg(target_os = "macos")]
     let _ = available_memory_bytes();
 }
 
@@ -156,8 +165,14 @@ pub fn prime_memory_reading() {
 /// fit, because a fitted share is right for the machine it was fitted on and
 /// wrong everywhere else.
 ///
-/// `None` when there is no such device to ask, which is every backend but
-/// Metal; callers then fall back to a share of physical memory.
+/// On CUDA the figure is the card's total memory, which is the only memory
+/// the weights and the pool can sit in: the host's RAM says nothing about it,
+/// and sizing from it gave a 20 GB RTX 4000 Ada in a 251 GB host a 163 GB
+/// budget and a 30.9 GB pool per model.
+///
+/// `None` when there is no such device to ask, the CPU backend or a CUDA
+/// build on a machine without a card; callers then fall back to a share of
+/// physical memory.
 #[cfg(feature = "metal")]
 fn device_working_set_bytes() -> Option<usize> {
     use std::sync::OnceLock;
@@ -173,9 +188,41 @@ fn device_working_set_bytes() -> Option<usize> {
     })
 }
 
-#[cfg(not(feature = "metal"))]
+#[cfg(all(feature = "cuda", not(feature = "metal")))]
+fn device_working_set_bytes() -> Option<usize> {
+    cuda_memory().map(|(_, total)| total)
+}
+
+#[cfg(not(any(feature = "metal", feature = "cuda")))]
 fn device_working_set_bytes() -> Option<usize> {
     None
+}
+
+/// The CUDA card the memory figures describe, the first of `--devices`.
+#[cfg(feature = "cuda")]
+static CUDA_ORDINAL: AtomicUsize = AtomicUsize::new(0);
+
+/// Names the CUDA card whose memory sizes the pools.
+///
+/// Called before the first budget is computed; the reading is taken once, so
+/// a later call changes nothing.
+pub fn set_cuda_ordinal(_ordinal: usize) {
+    #[cfg(feature = "cuda")]
+    CUDA_ORDINAL.store(_ordinal, Ordering::Relaxed);
+}
+
+/// Free and total memory of the card, as the driver reports them, read once
+/// and kept for the reason [`available_memory_bytes`] gives.
+#[cfg(feature = "cuda")]
+fn cuda_memory() -> Option<(usize, usize)> {
+    use std::sync::OnceLock;
+    static MEMORY: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    *MEMORY.get_or_init(|| {
+        let ordinal = CUDA_ORDINAL.load(Ordering::Relaxed);
+        let context = candle_core::cuda_backend::cudarc::driver::CudaContext::new(ordinal).ok()?;
+        let (free, total) = context.mem_get_info().ok()?;
+        (total > 0).then_some((free, total))
+    })
 }
 
 /// Memory the system could hand out: free pages plus the ones it can reclaim
@@ -247,7 +294,14 @@ fn available_bytes_in(report: &str) -> Option<usize> {
     (pages > 0).then(|| pages * page_size)
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Off macOS the only reading that matters is the card's own free memory:
+/// another process on the same card has already taken its share.
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+fn available_memory_bytes() -> Option<usize> {
+    cuda_memory().map(|(free, _)| free)
+}
+
+#[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
 fn available_memory_bytes() -> Option<usize> {
     None
 }
@@ -1699,6 +1753,134 @@ mod tests {
                 light <= budget,
                 "ceiling {light} exceeds what the device reported, {budget}"
             );
+        }
+    }
+
+    /// Contract: on a CUDA card the budget and every model's ceiling fit in
+    /// the card's memory, whatever the host's RAM.
+    ///
+    /// 0.1.2 on a 20 GB RTX 4000 Ada inside a 251 GB host announced a 163 GB
+    /// budget and granted each model a 30.9 GB pool, which only short prompts
+    /// and the lazy pool kept from running the card out of memory. Skipped
+    /// where there is no card to ask.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn the_budget_fits_in_the_card_not_in_the_host() {
+        let Some((free, total)) = cuda_memory() else {
+            return;
+        };
+        assert!(free <= total);
+        for is_cpu in [false, true] {
+            let budget = detect_system_kv_budget(None, is_cpu);
+            assert!(
+                budget <= free,
+                "budget {budget} over the card's free {free}"
+            );
+        }
+        let weights = total / 4;
+        let ceiling = safe_model_kv_ceiling(weights);
+        assert!(
+            ceiling + weights <= total,
+            "ceiling {ceiling} beside {weights} of weights over the card's {total}"
+        );
+        assert_eq!(safe_total_commitment_bytes(), total);
+    }
+
+    /// Contract: on a CUDA card every append hands back exactly the tokens the
+    /// sequence was given, in order, through buffer growth and through a
+    /// buffer recycled from the sequence before. Skipped where there is no
+    /// card.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_recycled_buffer_shows_each_sequence_its_own_tokens_on_cuda() {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return;
+        };
+        const HEADS: usize = 2;
+        const DIM: usize = 128;
+        const LAYERS: usize = 4;
+        let token = |seed: usize, next: usize, n: usize| -> Tensor {
+            let vals: Vec<f32> = (0..HEADS)
+                .flat_map(|h| {
+                    (next..next + n).flat_map(move |t| {
+                        (0..DIM).map(move |c| ((seed * 131 + h * 17 + t * 7 + c) % 251) as f32)
+                    })
+                })
+                .collect();
+            Tensor::from_vec(vals, (1, HEADS, n, DIM), &dev)
+                .unwrap()
+                .to_dtype(DType::BF16)
+                .unwrap()
+        };
+        let allocs: Vec<SharedBlockAllocator> = (0..LAYERS)
+            .map(|_| {
+                Arc::new(Mutex::new(
+                    BlockAllocator::growing(
+                        PoolSpec {
+                            max_blocks: 512,
+                            segment_blocks: 64,
+                            block_size: 16,
+                            n_kv_heads: HEADS,
+                            head_dim: DIM,
+                            dtype: DType::BF16,
+                            quantizer: None,
+                        },
+                        &dev,
+                    )
+                    .unwrap(),
+                ))
+            })
+            .collect();
+        for (seed, (prefill, decode)) in [
+            (40usize, 96usize),
+            (48, 200),
+            (48, 200),
+            (300, 40),
+            (20, 400),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut caches: Vec<PagedKvCache> = allocs
+                .iter()
+                .map(|a| PagedKvCache::new(Arc::clone(a)))
+                .collect();
+            let mut next = 0usize;
+            let steps = std::iter::once(prefill).chain(std::iter::repeat_n(1, decode));
+            for (step, n) in steps.enumerate() {
+                let t = token(seed, next, n);
+                next += n;
+                for (layer, cache) in caches.iter_mut().enumerate() {
+                    let (k, v) = cache.append(&t, &t).unwrap();
+                    let want = token(seed, 0, next)
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap();
+                    for (name, got) in [("k", &k), ("v", &v)] {
+                        assert_eq!(got.dims(), &[1, HEADS, next, DIM]);
+                        let got: Vec<f32> = got
+                            .to_dtype(DType::F32)
+                            .unwrap()
+                            .flatten_all()
+                            .unwrap()
+                            .to_vec1()
+                            .unwrap();
+                        let bad = (0..HEADS * next)
+                            .find(|&j| got[j * DIM..(j + 1) * DIM] != want[j * DIM..(j + 1) * DIM]);
+                        assert!(
+                            bad.is_none(),
+                            "sequence {seed}, step {step}, layer {layer}, {name}: row {} of {next} tokens is wrong",
+                            bad.unwrap() % next
+                        );
+                    }
+                }
+            }
+            for cache in &mut caches {
+                cache.clear();
+            }
         }
     }
 

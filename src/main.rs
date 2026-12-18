@@ -1133,6 +1133,7 @@ fn run_interactive(args: &RunArgs) -> anyhow::Result<()> {
     use std::io::{BufRead, Write};
 
     let cuda_idx = args.cuda_device.unwrap_or(0);
+    common::paged::set_cuda_ordinal(cuda_idx);
     let device = models::loader::select_device_at(cuda_idx, args.require_gpu)?;
 
     let tokenizer = Tokenizer::from_dir(&args.model_dir)?;

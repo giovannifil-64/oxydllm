@@ -1208,6 +1208,7 @@ fn spawn_load(params: SpawnLoadParams) {
             model: batch_model,
             weights_bytes: weights_size_bytes,
             context_len: max_context_len,
+            dtype: model_dtype,
         } = loaded;
         let max_seq_len = max_context_len;
         let vocab_size = batch_model.vocab_size();
@@ -1236,10 +1237,10 @@ fn spawn_load(params: SpawnLoadParams) {
             weights_gb = round_2(gb(weights_size_bytes)),
             kv_cache_gb = round_2(gb(kv_cache_bytes)),
             total_gb = round_2(gb(total_bytes)),
-            precision_profile = if matches!(device, candle_core::Device::Cpu) {
-                "F32/CPU"
-            } else {
-                "BF16/GPU"
+            precision_profile = match (&device, model_dtype) {
+                (candle_core::Device::Cpu, _) => "F32/CPU",
+                (_, candle_core::DType::F32) => "F32/GPU",
+                _ => "BF16/GPU",
             },
             "model loaded"
         );

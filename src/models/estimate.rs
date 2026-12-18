@@ -864,6 +864,42 @@ pub fn sum_safetensors_bytes(dir: &Path) -> Result<(usize, usize)> {
     Ok((total, qweight))
 }
 
+/// Bytes the float tensors of a safetensors checkpoint take once widened to
+/// F32, plus its other tensors as stored; `None` for a packed-integer
+/// checkpoint (one with `.qweight` tensors), which F32 does not apply to.
+///
+/// ## Errors
+/// Fails when the directory or a file's header cannot be read.
+pub fn safetensors_bytes_as_f32(dir: &Path) -> Result<Option<usize>> {
+    let paths: Vec<String> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("safetensors"))
+        })
+        .filter_map(|p| p.to_str().map(str::to_owned))
+        .collect();
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let mmap = unsafe { candle_core::safetensors::MmapedSafetensors::multi(&paths)? };
+    let mut total = 0usize;
+    for (name, view) in mmap.tensors() {
+        if name.ends_with(".qweight") {
+            return Ok(None);
+        }
+        let widening = match format!("{:?}", view.dtype()).as_str() {
+            "BF16" | "F16" => 2,
+            "F8_E4M3" | "F8_E5M2" => 4,
+            _ => 1,
+        };
+        total += view.data().len() * widening;
+    }
+    Ok(Some(total))
+}
+
 fn fmt_bytes(bytes: usize) -> String {
     const KB: usize = 1024;
     const MB: usize = KB * 1024;

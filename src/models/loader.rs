@@ -797,6 +797,50 @@ pub struct LoadedModel {
     pub model: Box<dyn BatchModel>,
     pub weights_bytes: usize,
     pub context_len: usize,
+    /// The float dtype the forward runs in.
+    pub dtype: DType,
+}
+
+/// Whether a float checkpoint runs in F32 on a CUDA card: when its weights,
+/// widened, take no more than half of the memory the card has to give.
+///
+/// BF16 through cuBLAS rounds differently with the number of rows in a
+/// product, so on 0.1.2 a greedy answer followed how much of the prompt the
+/// prefix cache already held: Qwen2.5-1.5B gave three answers to one prompt,
+/// one of them with doubled words, where F32 on the same card gives one, the
+/// answer Metal gives. F32 costs twice the memory and a third of the decode
+/// speed (41 against 61 tok/s on an RTX 4000 Ada), so it is the choice only
+/// while the other half of the card is left for the pool and the forward; a
+/// heavier model keeps BF16 and the dependence, until CUDA has kernels that
+/// fix the order of their sums as Metal's do.
+fn cuda_runs_in_f32(f32_weight_bytes: usize, card_bytes: usize) -> bool {
+    f32_weight_bytes <= card_bytes / 2
+}
+
+/// The float dtype a safetensors checkpoint runs in on `device`: F32 on CPU,
+/// BF16 on Metal, and on CUDA whichever [`cuda_runs_in_f32`] picks. A
+/// packed-integer checkpoint stays in BF16 there: F32 was not measured on one.
+fn safetensors_dtype(model_dir: &str, device: &Device) -> DType {
+    if matches!(device, Device::Cpu) {
+        return DType::F32;
+    }
+    if !device.is_cuda() {
+        return DType::BF16;
+    }
+    let Ok(Some(f32_bytes)) =
+        crate::models::estimate::safetensors_bytes_as_f32(Path::new(model_dir))
+    else {
+        return DType::BF16;
+    };
+    let card_bytes = crate::common::paged::safe_model_kv_ceiling(0);
+    let f32 = cuda_runs_in_f32(f32_bytes, card_bytes);
+    tracing::info!(
+        f32_weights_gb = f32_bytes as f64 / (1u64 << 30) as f64,
+        card_gb = card_bytes as f64 / (1u64 << 30) as f64,
+        dtype = if f32 { "F32" } else { "BF16" },
+        "float dtype chosen for this card; in BF16 a greedy answer can depend on what the prefix cache holds"
+    );
+    if f32 { DType::F32 } else { DType::BF16 }
 }
 
 /// Loads the model in `model_dir` as a [`BatchModel`], with the bytes its
@@ -804,7 +848,9 @@ pub struct LoadedModel {
 ///
 /// GGUF directories (per [`is_gguf_model`]) go through the GGUF path, where
 /// `model_id` selects the quant variant; everything else parses config.json
-/// and loads safetensors. Runtime dtype is BF16 on GPU, F32 on CPU.
+/// and loads safetensors. Runtime dtype is F32 on CPU and BF16 on GPU, except
+/// that a safetensors checkpoint light enough runs in F32 on CUDA
+/// ([`cuda_runs_in_f32`]).
 ///
 /// ## Errors
 ///
@@ -832,11 +878,7 @@ pub fn load_batch_model(
         let loaded = if is_gguf_model(model_dir) {
             load_batch_model_gguf(model_dir, model_id, device, opts, cap)
         } else {
-            let dtype = if matches!(device, Device::Cpu) {
-                DType::F32
-            } else {
-                DType::BF16
-            };
+            let dtype = safetensors_dtype(model_dir, device);
             let cfg = hf_parser::parse(&format!("{}/config.json", model_dir))?;
             load_standard_safetensors(cfg, model_dir, device, dtype, opts, cap)
         };
@@ -1519,6 +1561,7 @@ fn load_standard_safetensors(
             }),
             weights_bytes: weights_size,
             context_len: ctx,
+            dtype,
         })
     })();
 
@@ -1632,6 +1675,7 @@ fn load_batch_model_gguf(
         model: Box::new(model),
         weights_bytes: weights_size,
         context_len: ctx,
+        dtype,
     })
 }
 
@@ -2029,6 +2073,21 @@ mod model_kind_tests {
 #[cfg(test)]
 mod context_sizing_tests {
     use super::*;
+
+    /// Contract: on a CUDA card a float checkpoint runs in F32 while its
+    /// widened weights leave half the card free, and in BF16 past that.
+    ///
+    /// On a 20 GB card Qwen2.5-1.5B (5.75 GB in F32) and Granite 3.3 2B (9.4)
+    /// take F32; Qwen3-4B (16.4), which F32 left no pool for, keeps BF16.
+    #[test]
+    fn a_light_checkpoint_runs_in_f32_on_a_card() {
+        let gb = |x: f64| (x * (1u64 << 30) as f64) as usize;
+        let card = gb(19.4);
+        assert!(cuda_runs_in_f32(gb(5.75), card));
+        assert!(cuda_runs_in_f32(gb(9.4), card));
+        assert!(!cuda_runs_in_f32(gb(16.4), card));
+        assert!(!cuda_runs_in_f32(gb(5.75), gb(8.0)));
+    }
 
     /// Contract: the fitted context never exceeds what the model declares, so a
     /// machine with room to spare cannot push a model past the positions it was

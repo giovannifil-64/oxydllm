@@ -1162,6 +1162,7 @@ fn run_interactive(args: &RunArgs) -> anyhow::Result<()> {
         model: batch_model,
         weights_bytes: weights_size_bytes,
         context_len: max_seq_len,
+        ..
     } = loaded;
     let kv_cache_bytes = batch_model.kv_cache_bytes();
     let total_bytes = weights_size_bytes + kv_cache_bytes;

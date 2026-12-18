@@ -248,17 +248,35 @@ pub fn sigmoid(x: &Tensor) -> Result<Tensor> {
     ((x.neg()?.exp()? + 1.0)?).recip()
 }
 
+/// Softmax over the last dimension, in the dtype of `x`.
+///
+/// Half-precision rows are widened to F32 for the exponentials and their sum
+/// and narrowed at the end, as the fused Metal kernel does internally. Summed
+/// in BF16 the denominator stops growing once it is 256 times a term, so a row
+/// over a few hundred keys comes out with weights that do not add up to one.
 pub fn softmax_last_dim(x: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "metal")]
     if x.device().is_metal() {
         let x_c = x.contiguous()?;
         return super::metal_ops::softmax_fused(&x_c);
     }
+    let dtype = x.dtype();
+    let half = matches!(dtype, DType::BF16 | DType::F16);
+    let x = if half {
+        x.to_dtype(DType::F32)?
+    } else {
+        x.clone()
+    };
     let max = x.max_keepdim(candle_core::D::Minus1)?;
     let x = x.broadcast_sub(&max)?;
     let exp_x = x.exp()?;
     let sum = exp_x.sum_keepdim(candle_core::D::Minus1)?;
-    exp_x.broadcast_div(&sum)
+    let probs = exp_x.broadcast_div(&sum)?;
+    if half {
+        probs.to_dtype(dtype)
+    } else {
+        Ok(probs)
+    }
 }
 
 /// A quantized linear layer over GGUF `QTensor` weights.
@@ -705,6 +723,31 @@ impl AnyLinear {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Contract: the softmax of a half-precision row is the F32 softmax of
+    /// the same values, rounded once, so its weights add up to one however
+    /// many keys the row has.
+    ///
+    /// Summed in BF16, 2048 equal terms stop at 256 and every weight comes
+    /// out eight times too large.
+    #[test]
+    fn a_half_precision_softmax_is_the_f32_one_rounded() -> Result<()> {
+        let device = Device::Cpu;
+        let keys = 2048;
+        let values: Vec<f32> = (0..keys).map(|i| ((i * 37) % 11) as f32 * 0.25).collect();
+        let wide = Tensor::from_vec(values, (1, keys), &device)?;
+        let half = wide.to_dtype(DType::BF16)?;
+
+        let got = softmax_last_dim(&half)?;
+        assert_eq!(got.dtype(), DType::BF16);
+        let want = softmax_last_dim(&half.to_dtype(DType::F32)?)?.to_dtype(DType::BF16)?;
+        let got = got.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let want = want.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(got, want);
+        let total: f32 = got.iter().sum();
+        assert!((total - 1.0).abs() < 0.01, "weights add up to {total}");
+        Ok(())
+    }
 
     /// Contract: a GGUF weight stored as floats is multiplied by the kernels
     /// a safetensors weight is, so a row gets the bits that path gives it at

@@ -724,6 +724,67 @@ impl AnyLinear {
 mod tests {
     use super::*;
 
+    /// Probe, not a contract: which operations candle's CUDA backend runs on
+    /// an F8E4M3 tensor. With candle 0.11.1 every one fails with "named symbol
+    /// not found" (kernels compiled as `cast_f8_e4m3_f32`, looked up as
+    /// `cast_f8e4m3_f32`), which is why FP8 checkpoints are widened on the CPU
+    /// at load. Run on a card after a candle upgrade with
+    /// `cargo test --features cuda fp8_cuda_op_probe -- --ignored --nocapture`.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore]
+    fn fp8_cuda_op_probe() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        let wide = Tensor::rand(-1f32, 1f32, (8, 16), &Device::Cpu)?;
+        let cpu = wide.to_dtype(DType::F8E4M3)?;
+        let w = cpu.to_device(&device)?;
+        let ids = Tensor::new(&[1u32, 3], &device)?;
+        let scale = Tensor::new(&[0.5f32], &device)?;
+        let report = |name: &str, r: Result<Tensor>| match r
+            .and_then(|t| t.to_dtype(DType::F32)?.sum_all()?.to_scalar::<f32>())
+        {
+            Ok(v) => println!("fp8 probe: {name:<28} ok ({v:.3})"),
+            Err(e) => println!("fp8 probe: {name:<28} FAILED {e}"),
+        };
+        report("to_dtype F32", w.to_dtype(DType::F32));
+        report("to_dtype BF16", w.to_dtype(DType::BF16));
+        report(
+            "to_dtype F32 then BF16",
+            w.to_dtype(DType::F32).and_then(|t| t.to_dtype(DType::BF16)),
+        );
+        report("t contiguous", w.t().and_then(|t| t.contiguous()));
+        report(
+            "narrow contiguous",
+            w.narrow(1, 2, 4).and_then(|t| t.contiguous()),
+        );
+        report("copy", w.copy());
+        report("cat dim 0", Tensor::cat(&[&w, &w], 0));
+        report("cat dim 1", Tensor::cat(&[&w, &w], 1));
+        report("index_select", w.index_select(&ids, 0));
+        report("reshape", w.reshape((16, 8)));
+        report("zeros_like", w.zeros_like());
+        report("affine", w.affine(1.0, 0.0));
+        report(
+            "broadcast_mul F32 scale",
+            w.to_dtype(DType::F32).and_then(|t| t.broadcast_mul(&scale)),
+        );
+        report(
+            "f32 to fp8 on device",
+            wide.to_device(&device)
+                .and_then(|t| t.to_dtype(DType::F8E4M3)),
+        );
+        let x = Tensor::rand(-1f32, 1f32, (2, 3, 16), &device)?.to_dtype(DType::BF16)?;
+        report(
+            "Fp8Linear forward",
+            Fp8Linear::new(w.clone(), Some(scale.clone()), None).forward(&x),
+        );
+        report(
+            "Fp8Linear scalar scale",
+            Fp8Linear::new(w.clone(), Some(scale.reshape(())?), None).forward(&x),
+        );
+        Ok(())
+    }
+
     /// Contract: the softmax of a half-precision row is the F32 softmax of
     /// the same values, rounded once, so its weights add up to one however
     /// many keys the row has.

@@ -71,8 +71,10 @@ pub(crate) fn drain_metal(device: &Device, what: &str) -> Result<()> {
 ///
 /// Integer tensors and the F32-pinned GatedDeltaNet scalars
 /// ([`keeps_file_dtype`]) are returned as stored. FP8 weights are dequantized
-/// on CPU unless `preserve_fp8_weight` is set (non-Metal devices that can
-/// consume F8 directly). `force_f32` overrides the target dtype (used for
+/// on CPU unless `preserve_fp8_weight` is set, which only the CPU backend
+/// asks for: candle 0.11 looks its CUDA kernels up as `cast_f8e4m3_f32` while
+/// they are compiled as `cast_f8_e4m3_f32`, so no operation on an F8 tensor
+/// runs on a card, and Metal has no F8 kernels at all. `force_f32` overrides the target dtype (used for
 /// scale tensors). A failed device-side cast retries via CPU.
 ///
 /// ## Errors
@@ -372,7 +374,7 @@ impl ModelWeights {
                     name,
                     &Device::Cpu,
                     dtype,
-                    preserve_fp8_weight && !device.is_metal(),
+                    preserve_fp8_weight && device.is_cpu(),
                     force_f32,
                     f8_names.contains(name),
                 )?;

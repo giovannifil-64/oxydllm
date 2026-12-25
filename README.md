@@ -530,6 +530,7 @@ What that run established, on a small set of checkpoints and short prompts:
 - Dense safetensors, FP8, AWQ, GPTQ and GGUF K-quant checkpoints, the hybrid Qwen3.5 family, OLMoE and both embedding families load and answer; decode ran at 27 to 60 tok/s on the 20 GB card.
 - 0.1.2 and earlier size the KV cache from the host's RAM instead of the card's memory, do not run FP8 checkpoints, and can give a dense BF16 checkpoint different greedy answers according to what the prefix cache holds. These are corrected after 0.1.2.
 - A float safetensors checkpoint runs in F32 when its widened weights take no more than half the card, which makes its greedy answers independent of batching and of the prefix cache at about two thirds of the BF16 speed. A heavier one runs in BF16, where an answer can still differ between a first and a repeated request or under concurrency: the batch invariance listed under Features is a Metal property.
+- A GGUF K-quant checkpoint keeps BF16 activations on a card and has the same dependence: on Qwen2.5-1.5B Q4_K_M seven prompts in ten were answered one way by a first request and another way by every repeat (six in ten on 0.1.2). Each of the two answers is the same across restarts.
 - The importance-quantized GGUF types (IQ4_XS, IQ4_NL, IQ3_S) are decoded on Metal only.
 - Not measured: long contexts, prefill throughput, structured output, tools.
 

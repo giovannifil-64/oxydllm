@@ -708,7 +708,8 @@ elif [ "${OS}" = "Darwin" ]; then
     install_launchd_agent
 fi
 
-INSTALLED_VER="$(${DEST} --version 2>/dev/null | head -1 || echo unknown)"
+INSTALLED_VER="$(${DEST} --version 2>/dev/null | head -1)"
+[ -n "${INSTALLED_VER}" ] || INSTALLED_VER="unknown: the binary did not start, see the warnings above"
 
 echo ""
 say "oxydLLM installed successfully."

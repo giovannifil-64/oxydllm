@@ -22,7 +22,7 @@ All notable changes to this project will be documented in this file.
 
 - `oxydllm pull` on a build without Metal refuses a GGUF holding importance-quantized tensors (IQ4_XS, IQ4_NL, IQ3_S) from its header. Their kernels exist on Metal only, and a CUDA or CPU build downloaded the file whole and then answered 500 at load.
 
-- The installer says when the CUDA 13 runtime libraries a CUDA build links against (`libcublas.so.13`, `libcudart.so.13`, `libcurand.so.10`) are missing, with the packages that provide them. On a machine with an older CUDA toolkit the binary stopped at start with `error while loading shared libraries`; the README states the requirement and what the first run on Ada Lovelace hardware established.
+- The installer says when the CUDA 13 runtime libraries a CUDA build links against (`libcublas.so.13`, `libcudart.so.13`, `libcurand.so.10`) are missing, with the packages that provide them. On a machine with an older CUDA toolkit the binary stopped at start with `error while loading shared libraries`; the README states the requirement and what the first run on Ada Lovelace hardware established. When the installed binary cannot start, the summary says so instead of printing an empty version under "installed successfully".
 
 ### Dependencies
 

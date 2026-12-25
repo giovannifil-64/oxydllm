@@ -2,7 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## 0.1.3 (2026-12-26)
+
+A patch that decodes concurrent sequences faster with the same bits and corrects what the first run of the CUDA build on real hardware showed. On Metal a decode step reads all its greedy tokens back at once and RoPE rotates queries and keys where they lie: six concurrent sequences gain 7 to 17% in total. On CUDA, run on Ada Lovelace cards only, the KV cache is sized from the card, FP8 checkpoints load, a light float checkpoint runs in F32 so that its answer no longer follows the prefix cache, and the installer says when the CUDA 13 libraries are missing; a GGUF or a heavier checkpoint can still answer a first and a repeated request differently on a card. `oxydllm run` keeps the answers of a model whose template mentions reasoning, and `serde_json` and `url` are updated for four advisories. The gate was a sweep of the 66 checkpoints against 0.1.2 with no runtime defect, and the 0.1.2 binary run beside this one on 23 of them: the same tokens and the same logprobs.
 
 ### Performance and Efficiency
 

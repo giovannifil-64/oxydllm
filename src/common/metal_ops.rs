@@ -2887,35 +2887,53 @@ struct MppGemmParams {
 const MPP_GEMM_TILE: usize = 64;
 
 /// The tile of the staged GEMM, rows of the activation by columns of the
-/// weight one threadgroup serves, which the host picks by row count. The
-/// tile never touches the bits, since every tile reduces `k` in the same
-/// order (the row-invariance tests hold a row through each tile against
-/// the row alone), so the choice is speed alone: measured on the shapes of
-/// Qwen2.5-1.5B on 2026-10-30, the 32x32 tile serves sixteen rows in two
-/// fifths of the time of 128x64, whose matmul is mostly padding there, and
-/// 128x64 keeps the long prefills, where the 32-column tile loses on the
-/// narrow projections. The grid is derived from the tile, so a kernel
-/// retuned to another one cannot leave rows or columns uncomputed.
+/// weight one threadgroup serves, which the host picks by row count and by
+/// the width of the weight. The tile never touches the bits, since every
+/// tile reduces `k` in the same order (the row-invariance tests hold a row
+/// through each tile against the row alone), so the choice is speed alone.
+///
+/// A staged tile of the weight is dequantized once for the rows of its
+/// threadgroup, so the taller the tile the less the dequantization costs
+/// per multiply; the accumulator of a threadgroup holds 8192 products, which
+/// is 128 rows by 64 columns or 256 by 32. Measured on an M5 on 2026-12-26
+/// on the shapes of three checkpoints, a long prefill runs 3 to 45% faster
+/// through 256x32 than through 128x64, by format and row count, except
+/// where the weight is wider than about ten thousand outputs and the rows
+/// pass 512: there the narrow tile reads the activation for twice as many
+/// column tiles and 128x64 is up to a quarter faster. A short prefill takes
+/// the shorter tiles, whose matmul would otherwise be mostly padding
+/// (2026-10-30: sixteen rows in two fifths of the time of 128x64). The grid
+/// is derived from the tile, so a kernel retuned to another one cannot
+/// leave rows or columns uncomputed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StagedTile {
     M128N64,
     M128N32,
     M64N32,
     M32N32,
+    M256N32,
 }
 
 impl StagedTile {
-    fn for_rows(m: usize) -> Self {
+    /// Widest weight, in outputs, the 256x32 tile serves past
+    /// [`Self::TALL_MAX_ROWS_WIDE`] rows.
+    const TALL_MAX_COLS: usize = 10240;
+    /// Rows up to which the 256x32 tile serves a weight of any width.
+    const TALL_MAX_ROWS_WIDE: usize = 512;
+
+    fn for_shape(m: usize, n: usize) -> Self {
         match m {
             0..=32 => Self::M32N32,
             33..=64 => Self::M64N32,
             65..=128 => Self::M128N32,
+            _ if n <= Self::TALL_MAX_COLS || m <= Self::TALL_MAX_ROWS_WIDE => Self::M256N32,
             _ => Self::M128N64,
         }
     }
 
     fn rows(self) -> usize {
         match self {
+            Self::M256N32 => 256,
             Self::M128N64 | Self::M128N32 => 128,
             Self::M64N32 => 64,
             Self::M32N32 => 32,
@@ -3178,85 +3196,98 @@ impl WeightKind {
 
     /// The staged GEMM kernels that read this kind at prefill, one per
     /// [`StagedTile`] in the order of its variants.
-    fn staged_kernels(self) -> [&'static str; 4] {
+    fn staged_kernels(self) -> [&'static str; 5] {
         match self {
             Self::Q4_0 => [
                 "mpp_gemm_q4_0_staged",
                 "mpp_gemm_q4_0_staged_128x32",
                 "mpp_gemm_q4_0_staged_64x32",
                 "mpp_gemm_q4_0_staged_32x32",
+                "mpp_gemm_q4_0_staged_256x32",
             ],
             Self::Q4_1 => [
                 "mpp_gemm_q4_1_staged",
                 "mpp_gemm_q4_1_staged_128x32",
                 "mpp_gemm_q4_1_staged_64x32",
                 "mpp_gemm_q4_1_staged_32x32",
+                "mpp_gemm_q4_1_staged_256x32",
             ],
             Self::Q5_0 => [
                 "mpp_gemm_q5_0_staged",
                 "mpp_gemm_q5_0_staged_128x32",
                 "mpp_gemm_q5_0_staged_64x32",
                 "mpp_gemm_q5_0_staged_32x32",
+                "mpp_gemm_q5_0_staged_256x32",
             ],
             Self::Q5_1 => [
                 "mpp_gemm_q5_1_staged",
                 "mpp_gemm_q5_1_staged_128x32",
                 "mpp_gemm_q5_1_staged_64x32",
                 "mpp_gemm_q5_1_staged_32x32",
+                "mpp_gemm_q5_1_staged_256x32",
             ],
             Self::Q8_0 => [
                 "mpp_gemm_q8_0_staged",
                 "mpp_gemm_q8_0_staged_128x32",
                 "mpp_gemm_q8_0_staged_64x32",
                 "mpp_gemm_q8_0_staged_32x32",
+                "mpp_gemm_q8_0_staged_256x32",
             ],
             Self::Q2K => [
                 "mpp_gemm_q2k_staged",
                 "mpp_gemm_q2k_staged_128x32",
                 "mpp_gemm_q2k_staged_64x32",
                 "mpp_gemm_q2k_staged_32x32",
+                "mpp_gemm_q2k_staged_256x32",
             ],
             Self::Q3K => [
                 "mpp_gemm_q3k_staged",
                 "mpp_gemm_q3k_staged_128x32",
                 "mpp_gemm_q3k_staged_64x32",
                 "mpp_gemm_q3k_staged_32x32",
+                "mpp_gemm_q3k_staged_256x32",
             ],
             Self::Q4K => [
                 "mpp_gemm_q4k_staged",
                 "mpp_gemm_q4k_staged_128x32",
                 "mpp_gemm_q4k_staged_64x32",
                 "mpp_gemm_q4k_staged_32x32",
+                "mpp_gemm_q4k_staged_256x32",
             ],
             Self::Q5K => [
                 "mpp_gemm_q5k_staged",
                 "mpp_gemm_q5k_staged_128x32",
                 "mpp_gemm_q5k_staged_64x32",
                 "mpp_gemm_q5k_staged_32x32",
+                "mpp_gemm_q5k_staged_256x32",
             ],
             Self::Q6K => [
                 "mpp_gemm_q6k_staged",
                 "mpp_gemm_q6k_staged_128x32",
                 "mpp_gemm_q6k_staged_64x32",
                 "mpp_gemm_q6k_staged_32x32",
+                "mpp_gemm_q6k_staged_256x32",
             ],
             Self::Iq4Nl => [
                 "mpp_gemm_iq4_nl_staged",
                 "mpp_gemm_iq4_nl_staged_128x32",
                 "mpp_gemm_iq4_nl_staged_64x32",
                 "mpp_gemm_iq4_nl_staged_32x32",
+                "mpp_gemm_iq4_nl_staged_256x32",
             ],
             Self::Iq4Xs => [
                 "mpp_gemm_iq4_xs_staged",
                 "mpp_gemm_iq4_xs_staged_128x32",
                 "mpp_gemm_iq4_xs_staged_64x32",
                 "mpp_gemm_iq4_xs_staged_32x32",
+                "mpp_gemm_iq4_xs_staged_256x32",
             ],
             Self::Iq3S => [
                 "mpp_gemm_iq3_s_staged",
                 "mpp_gemm_iq3_s_staged_128x32",
                 "mpp_gemm_iq3_s_staged_64x32",
                 "mpp_gemm_iq3_s_staged_32x32",
+                "mpp_gemm_iq3_s_staged_256x32",
             ],
         }
     }
@@ -3434,7 +3465,7 @@ impl CustomOp1 for MppStagedMatmul {
             group_shift: 0,
         };
 
-        let tile = StagedTile::for_rows(m);
+        let tile = StagedTile::for_shape(m, n);
         let pipeline = get_or_compile_mpp_pipeline(device.device(), self.weight.kernel(tile))?;
         let encoder = device.command_encoder()?;
         let encoder = encoder.as_ref();
@@ -9188,9 +9219,10 @@ mod gguf_matvec_tests {
     /// Kernel time of the crate's gemv at one and eight rows, of the staged
     /// GEMM and of candle's quantized matmul at the row counts a short prompt
     /// prefills, on the shapes of Qwen2.5-1.5B (findings 7 and 8 of the
-    /// October 2026 audit). With `GGUF_PROBE_BITS=write` the staged output
-    /// bits go to `/tmp/staged_bits_<kind>_<n>x<k>.bin`; with `=check` they
-    /// are compared against those files.
+    /// October 2026 audit). With `GGUF_PROBE_BITS=write` the output bits of
+    /// every kernel and row count go to `/tmp/gemv_bits_*` and
+    /// `/tmp/staged_bits_*`; with `=check` they are compared against those
+    /// files, which is how a retuned tile is shown to keep them.
     #[test]
     #[ignore = "perf probe (requires macOS 26 / Metal 4)"]
     fn gguf_kernel_time_probe() {
@@ -9276,7 +9308,7 @@ mod gguf_matvec_tests {
                     line += if same { " same" } else { " DIFFER" };
                 }
             }
-            for m in [16usize, 32, 128, 512] {
+            for m in [16usize, 32, 128, 512, 640] {
                 let x = activations(m, k).to_device(&dev).unwrap();
                 if m <= 32 {
                     let x32 = x.to_dtype(DType::F32).unwrap();
@@ -9288,16 +9320,13 @@ mod gguf_matvec_tests {
                     let run = || mpp_staged_matmul(&x, staged).unwrap();
                     let t = time(&run).min(time(&run));
                     line += &format!("  staged{m}: {:6.1} us", t * 1e6);
-                    if m == 16 {
-                        let path = format!("/tmp/staged_bits_{dtype:?}_{n}x{k}.bin");
-                        let got: Vec<u8> =
-                            bits(&out).iter().flat_map(|b| b.to_le_bytes()).collect();
-                        if mode == "write" {
-                            std::fs::write(&path, &got).unwrap();
-                        } else if mode == "check" {
-                            let same = std::fs::read(&path).map(|r| r == got).unwrap_or(false);
-                            line += if same { "  bits=same" } else { "  bits=DIFFER" };
-                        }
+                    let path = format!("/tmp/staged_bits_{dtype:?}_{n}x{k}_m{m}.bin");
+                    let got: Vec<u8> = bits(&out).iter().flat_map(|b| b.to_le_bytes()).collect();
+                    if mode == "write" {
+                        std::fs::write(&path, &got).unwrap();
+                    } else if mode == "check" {
+                        let same = std::fs::read(&path).map(|r| r == got).unwrap_or(false);
+                        line += if same { " same" } else { " DIFFER" };
                     }
                 }
             }
@@ -9462,6 +9491,71 @@ mod row_invariance_tests {
                         "{dtype:?} [{n}x{k}] m={m}: rows {bad:?} differ from the row alone"
                     );
                 }
+            }
+        }
+    }
+
+    /// Contract: the two tiles of a long prefill, 256x32 and the 128x64 a
+    /// weight too wide for it takes past 512 rows, give a row the bits it
+    /// gets alone, at the tile boundaries and in the partial last tile. A
+    /// prompt prefilled in one chunk, in two, or behind a cached prefix
+    /// lands its rows in other tiles and must get the same logits.
+    #[test]
+    fn the_long_prefill_tiles_give_a_row_the_bits_of_the_row_alone() {
+        let Ok(dev) = Device::new_metal(0) else {
+            return;
+        };
+        let Device::Metal(md) = &dev else {
+            return;
+        };
+        if !mpp_gemm_available(md.device()) {
+            return;
+        }
+        for (n, k, m, tile) in [
+            (1536usize, 2048usize, 300usize, StagedTile::M256N32),
+            (1536, 2048, 600, StagedTile::M256N32),
+            (10496, 256, 300, StagedTile::M256N32),
+            (10496, 256, 600, StagedTile::M128N64),
+        ] {
+            assert_eq!(StagedTile::for_shape(m, n), tile, "[{n}x{k}] m={m}");
+            let w: Vec<f32> = (0..n * k)
+                .map(|i| (((i as u64).wrapping_mul(2654435761) % 97) as f32 - 48.0) * 0.02)
+                .collect();
+            for dtype in [
+                GgmlDType::Q4_0,
+                GgmlDType::Q8_0,
+                GgmlDType::Q2K,
+                GgmlDType::Q3K,
+                GgmlDType::Q4K,
+                GgmlDType::Q5K,
+                GgmlDType::Q6K,
+            ] {
+                let qt = QTensor::quantize(
+                    &Tensor::from_vec(w.clone(), (n, k), &Device::Cpu).unwrap(),
+                    dtype,
+                )
+                .unwrap();
+                let staged = StagedWeight::new(
+                    md.new_buffer_with_data(&qt.data().unwrap()).unwrap(),
+                    dtype,
+                    &[n, k],
+                )
+                .unwrap();
+                let x = activations(m, k, &dev);
+                let batched = mpp_staged_matmul(&x, &staged).unwrap();
+                let bad: Vec<usize> = [0, 127, 128, 255, 256, 257, 511, 512, m - 1]
+                    .into_iter()
+                    .filter(|&i| i < m)
+                    .filter(|&i| {
+                        let alone =
+                            mpp_staged_matmul(&x.narrow(0, i, 1).unwrap(), &staged).unwrap();
+                        bits(&batched.narrow(0, i, 1).unwrap()) != bits(&alone)
+                    })
+                    .collect();
+                assert!(
+                    bad.is_empty(),
+                    "{dtype:?} [{n}x{k}] m={m}: rows {bad:?} differ from the row alone"
+                );
             }
         }
     }

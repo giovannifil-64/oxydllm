@@ -198,14 +198,17 @@ inline void gptq_stage_tile(
 
 #define QK_K 256
 
-// The long-prefill tile, taller than the packed-quant path uses: each staged
+// The 64-column tile, taller than the packed-quant path uses: each staged
 // tile of the weight then serves twice as many rows of the activation, which
 // is the ratio that decides how much the dequantisation costs per multiply.
-// Short prefills take the smaller tiles instantiated at the end of the file.
+// The 32-column tiles instantiated at the end of the file take that ratio
+// further, up to 256 rows a staged tile, and step k by NARROW_BK so that a
+// step stages as many weights as a 64-column tile does in a step of 64.
 constant constexpr int Q4K_TM = 128;
 constant constexpr int Q4K_BK = 64;
 constant constexpr int Q6K_BK = 128;
 constant constexpr int Q4K_TN = 64;
+constant constexpr int NARROW_BK = 128;
 
 typedef struct {
     half     d;
@@ -834,9 +837,9 @@ inline void gemm_staged(
     }
 }
 
-// The staged GEMM of every block type, in the four tiles the host picks by
-// row count (see `StagedTile` in metal_ops.rs): the tile never touches the
-// bits, since every tile reduces k in the same order.
+// The staged GEMM of every block type, in the five tiles the host picks by
+// row count and width (see `StagedTile` in metal_ops.rs): neither the tile
+// nor the k step touches the bits, since each reduces k in the same order.
 template <typename BLOCK, int TM, int TN, int BK>
 kernel void mpp_staged_kernel(
     device bfloat*      a       [[buffer(0)]],
@@ -851,57 +854,70 @@ kernel void mpp_staged_kernel(
 }
 
 template [[host_name("mpp_gemm_q4_0_staged")]] kernel void mpp_staged_kernel<block_q4_0, Q4K_TM, Q4K_TN, Q4K_BK>(device bfloat*, device block_q4_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q4_0_staged_128x32")]] kernel void mpp_staged_kernel<block_q4_0, 128, 32, Q4K_BK>(device bfloat*, device block_q4_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q4_0_staged_64x32")]] kernel void mpp_staged_kernel<block_q4_0, 64, 32, Q4K_BK>(device bfloat*, device block_q4_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q4_0_staged_32x32")]] kernel void mpp_staged_kernel<block_q4_0, 32, 32, Q4K_BK>(device bfloat*, device block_q4_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q4_0_staged_128x32")]] kernel void mpp_staged_kernel<block_q4_0, 128, 32, NARROW_BK>(device bfloat*, device block_q4_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q4_0_staged_64x32")]] kernel void mpp_staged_kernel<block_q4_0, 64, 32, NARROW_BK>(device bfloat*, device block_q4_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q4_0_staged_32x32")]] kernel void mpp_staged_kernel<block_q4_0, 32, 32, NARROW_BK>(device bfloat*, device block_q4_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q4_0_staged_256x32")]] kernel void mpp_staged_kernel<block_q4_0, 256, 32, NARROW_BK>(device bfloat*, device block_q4_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 template [[host_name("mpp_gemm_q4_1_staged")]] kernel void mpp_staged_kernel<block_q4_1, Q4K_TM, Q4K_TN, Q4K_BK>(device bfloat*, device block_q4_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q4_1_staged_128x32")]] kernel void mpp_staged_kernel<block_q4_1, 128, 32, Q4K_BK>(device bfloat*, device block_q4_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q4_1_staged_64x32")]] kernel void mpp_staged_kernel<block_q4_1, 64, 32, Q4K_BK>(device bfloat*, device block_q4_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q4_1_staged_32x32")]] kernel void mpp_staged_kernel<block_q4_1, 32, 32, Q4K_BK>(device bfloat*, device block_q4_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q4_1_staged_128x32")]] kernel void mpp_staged_kernel<block_q4_1, 128, 32, NARROW_BK>(device bfloat*, device block_q4_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q4_1_staged_64x32")]] kernel void mpp_staged_kernel<block_q4_1, 64, 32, NARROW_BK>(device bfloat*, device block_q4_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q4_1_staged_32x32")]] kernel void mpp_staged_kernel<block_q4_1, 32, 32, NARROW_BK>(device bfloat*, device block_q4_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q4_1_staged_256x32")]] kernel void mpp_staged_kernel<block_q4_1, 256, 32, NARROW_BK>(device bfloat*, device block_q4_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 template [[host_name("mpp_gemm_q5_0_staged")]] kernel void mpp_staged_kernel<block_q5_0, Q4K_TM, Q4K_TN, Q4K_BK>(device bfloat*, device block_q5_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q5_0_staged_128x32")]] kernel void mpp_staged_kernel<block_q5_0, 128, 32, Q4K_BK>(device bfloat*, device block_q5_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q5_0_staged_64x32")]] kernel void mpp_staged_kernel<block_q5_0, 64, 32, Q4K_BK>(device bfloat*, device block_q5_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q5_0_staged_32x32")]] kernel void mpp_staged_kernel<block_q5_0, 32, 32, Q4K_BK>(device bfloat*, device block_q5_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q5_0_staged_128x32")]] kernel void mpp_staged_kernel<block_q5_0, 128, 32, NARROW_BK>(device bfloat*, device block_q5_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q5_0_staged_64x32")]] kernel void mpp_staged_kernel<block_q5_0, 64, 32, NARROW_BK>(device bfloat*, device block_q5_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q5_0_staged_32x32")]] kernel void mpp_staged_kernel<block_q5_0, 32, 32, NARROW_BK>(device bfloat*, device block_q5_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q5_0_staged_256x32")]] kernel void mpp_staged_kernel<block_q5_0, 256, 32, NARROW_BK>(device bfloat*, device block_q5_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 template [[host_name("mpp_gemm_q5_1_staged")]] kernel void mpp_staged_kernel<block_q5_1, Q4K_TM, Q4K_TN, Q4K_BK>(device bfloat*, device block_q5_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q5_1_staged_128x32")]] kernel void mpp_staged_kernel<block_q5_1, 128, 32, Q4K_BK>(device bfloat*, device block_q5_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q5_1_staged_64x32")]] kernel void mpp_staged_kernel<block_q5_1, 64, 32, Q4K_BK>(device bfloat*, device block_q5_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q5_1_staged_32x32")]] kernel void mpp_staged_kernel<block_q5_1, 32, 32, Q4K_BK>(device bfloat*, device block_q5_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q5_1_staged_128x32")]] kernel void mpp_staged_kernel<block_q5_1, 128, 32, NARROW_BK>(device bfloat*, device block_q5_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q5_1_staged_64x32")]] kernel void mpp_staged_kernel<block_q5_1, 64, 32, NARROW_BK>(device bfloat*, device block_q5_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q5_1_staged_32x32")]] kernel void mpp_staged_kernel<block_q5_1, 32, 32, NARROW_BK>(device bfloat*, device block_q5_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q5_1_staged_256x32")]] kernel void mpp_staged_kernel<block_q5_1, 256, 32, NARROW_BK>(device bfloat*, device block_q5_1*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 template [[host_name("mpp_gemm_q8_0_staged")]] kernel void mpp_staged_kernel<block_q8_0, Q4K_TM, Q4K_TN, Q4K_BK>(device bfloat*, device block_q8_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q8_0_staged_128x32")]] kernel void mpp_staged_kernel<block_q8_0, 128, 32, Q4K_BK>(device bfloat*, device block_q8_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q8_0_staged_64x32")]] kernel void mpp_staged_kernel<block_q8_0, 64, 32, Q4K_BK>(device bfloat*, device block_q8_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q8_0_staged_32x32")]] kernel void mpp_staged_kernel<block_q8_0, 32, 32, Q4K_BK>(device bfloat*, device block_q8_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q8_0_staged_128x32")]] kernel void mpp_staged_kernel<block_q8_0, 128, 32, NARROW_BK>(device bfloat*, device block_q8_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q8_0_staged_64x32")]] kernel void mpp_staged_kernel<block_q8_0, 64, 32, NARROW_BK>(device bfloat*, device block_q8_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q8_0_staged_32x32")]] kernel void mpp_staged_kernel<block_q8_0, 32, 32, NARROW_BK>(device bfloat*, device block_q8_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q8_0_staged_256x32")]] kernel void mpp_staged_kernel<block_q8_0, 256, 32, NARROW_BK>(device bfloat*, device block_q8_0*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 template [[host_name("mpp_gemm_q2k_staged")]] kernel void mpp_staged_kernel<block_q2_K, Q4K_TM, Q4K_TN, Q4K_BK>(device bfloat*, device block_q2_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q2k_staged_128x32")]] kernel void mpp_staged_kernel<block_q2_K, 128, 32, Q4K_BK>(device bfloat*, device block_q2_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q2k_staged_64x32")]] kernel void mpp_staged_kernel<block_q2_K, 64, 32, Q4K_BK>(device bfloat*, device block_q2_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q2k_staged_32x32")]] kernel void mpp_staged_kernel<block_q2_K, 32, 32, Q4K_BK>(device bfloat*, device block_q2_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q2k_staged_128x32")]] kernel void mpp_staged_kernel<block_q2_K, 128, 32, NARROW_BK>(device bfloat*, device block_q2_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q2k_staged_64x32")]] kernel void mpp_staged_kernel<block_q2_K, 64, 32, NARROW_BK>(device bfloat*, device block_q2_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q2k_staged_32x32")]] kernel void mpp_staged_kernel<block_q2_K, 32, 32, NARROW_BK>(device bfloat*, device block_q2_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q2k_staged_256x32")]] kernel void mpp_staged_kernel<block_q2_K, 256, 32, NARROW_BK>(device bfloat*, device block_q2_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 template [[host_name("mpp_gemm_q3k_staged")]] kernel void mpp_staged_kernel<block_q3_K, Q4K_TM, Q4K_TN, Q4K_BK>(device bfloat*, device block_q3_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q3k_staged_128x32")]] kernel void mpp_staged_kernel<block_q3_K, 128, 32, Q4K_BK>(device bfloat*, device block_q3_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q3k_staged_64x32")]] kernel void mpp_staged_kernel<block_q3_K, 64, 32, Q4K_BK>(device bfloat*, device block_q3_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q3k_staged_32x32")]] kernel void mpp_staged_kernel<block_q3_K, 32, 32, Q4K_BK>(device bfloat*, device block_q3_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q3k_staged_128x32")]] kernel void mpp_staged_kernel<block_q3_K, 128, 32, NARROW_BK>(device bfloat*, device block_q3_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q3k_staged_64x32")]] kernel void mpp_staged_kernel<block_q3_K, 64, 32, NARROW_BK>(device bfloat*, device block_q3_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q3k_staged_32x32")]] kernel void mpp_staged_kernel<block_q3_K, 32, 32, NARROW_BK>(device bfloat*, device block_q3_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q3k_staged_256x32")]] kernel void mpp_staged_kernel<block_q3_K, 256, 32, NARROW_BK>(device bfloat*, device block_q3_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 template [[host_name("mpp_gemm_q4k_staged")]] kernel void mpp_staged_kernel<block_q4_K, Q4K_TM, Q4K_TN, Q4K_BK>(device bfloat*, device block_q4_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q4k_staged_128x32")]] kernel void mpp_staged_kernel<block_q4_K, 128, 32, Q4K_BK>(device bfloat*, device block_q4_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q4k_staged_64x32")]] kernel void mpp_staged_kernel<block_q4_K, 64, 32, Q4K_BK>(device bfloat*, device block_q4_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q4k_staged_32x32")]] kernel void mpp_staged_kernel<block_q4_K, 32, 32, Q4K_BK>(device bfloat*, device block_q4_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q4k_staged_128x32")]] kernel void mpp_staged_kernel<block_q4_K, 128, 32, NARROW_BK>(device bfloat*, device block_q4_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q4k_staged_64x32")]] kernel void mpp_staged_kernel<block_q4_K, 64, 32, NARROW_BK>(device bfloat*, device block_q4_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q4k_staged_32x32")]] kernel void mpp_staged_kernel<block_q4_K, 32, 32, NARROW_BK>(device bfloat*, device block_q4_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q4k_staged_256x32")]] kernel void mpp_staged_kernel<block_q4_K, 256, 32, NARROW_BK>(device bfloat*, device block_q4_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 template [[host_name("mpp_gemm_q5k_staged")]] kernel void mpp_staged_kernel<block_q5_K, Q4K_TM, Q4K_TN, Q4K_BK>(device bfloat*, device block_q5_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q5k_staged_128x32")]] kernel void mpp_staged_kernel<block_q5_K, 128, 32, Q4K_BK>(device bfloat*, device block_q5_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q5k_staged_64x32")]] kernel void mpp_staged_kernel<block_q5_K, 64, 32, Q4K_BK>(device bfloat*, device block_q5_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q5k_staged_32x32")]] kernel void mpp_staged_kernel<block_q5_K, 32, 32, Q4K_BK>(device bfloat*, device block_q5_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q5k_staged_128x32")]] kernel void mpp_staged_kernel<block_q5_K, 128, 32, NARROW_BK>(device bfloat*, device block_q5_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q5k_staged_64x32")]] kernel void mpp_staged_kernel<block_q5_K, 64, 32, NARROW_BK>(device bfloat*, device block_q5_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q5k_staged_32x32")]] kernel void mpp_staged_kernel<block_q5_K, 32, 32, NARROW_BK>(device bfloat*, device block_q5_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q5k_staged_256x32")]] kernel void mpp_staged_kernel<block_q5_K, 256, 32, NARROW_BK>(device bfloat*, device block_q5_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 template [[host_name("mpp_gemm_q6k_staged")]] kernel void mpp_staged_kernel<block_q6_K, Q4K_TM, Q4K_TN, Q6K_BK>(device bfloat*, device block_q6_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q6k_staged_128x32")]] kernel void mpp_staged_kernel<block_q6_K, 128, 32, Q6K_BK>(device bfloat*, device block_q6_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q6k_staged_64x32")]] kernel void mpp_staged_kernel<block_q6_K, 64, 32, Q6K_BK>(device bfloat*, device block_q6_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_q6k_staged_32x32")]] kernel void mpp_staged_kernel<block_q6_K, 32, 32, Q6K_BK>(device bfloat*, device block_q6_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q6k_staged_128x32")]] kernel void mpp_staged_kernel<block_q6_K, 128, 32, NARROW_BK>(device bfloat*, device block_q6_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q6k_staged_64x32")]] kernel void mpp_staged_kernel<block_q6_K, 64, 32, NARROW_BK>(device bfloat*, device block_q6_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q6k_staged_32x32")]] kernel void mpp_staged_kernel<block_q6_K, 32, 32, NARROW_BK>(device bfloat*, device block_q6_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_q6k_staged_256x32")]] kernel void mpp_staged_kernel<block_q6_K, 256, 32, NARROW_BK>(device bfloat*, device block_q6_K*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 template [[host_name("mpp_gemm_iq4_nl_staged")]] kernel void mpp_staged_kernel<block_iq4_nl, Q4K_TM, Q4K_TN, Q4K_BK>(device bfloat*, device block_iq4_nl*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_iq4_nl_staged_128x32")]] kernel void mpp_staged_kernel<block_iq4_nl, 128, 32, Q4K_BK>(device bfloat*, device block_iq4_nl*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_iq4_nl_staged_64x32")]] kernel void mpp_staged_kernel<block_iq4_nl, 64, 32, Q4K_BK>(device bfloat*, device block_iq4_nl*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_iq4_nl_staged_32x32")]] kernel void mpp_staged_kernel<block_iq4_nl, 32, 32, Q4K_BK>(device bfloat*, device block_iq4_nl*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_iq4_nl_staged_128x32")]] kernel void mpp_staged_kernel<block_iq4_nl, 128, 32, NARROW_BK>(device bfloat*, device block_iq4_nl*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_iq4_nl_staged_64x32")]] kernel void mpp_staged_kernel<block_iq4_nl, 64, 32, NARROW_BK>(device bfloat*, device block_iq4_nl*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_iq4_nl_staged_32x32")]] kernel void mpp_staged_kernel<block_iq4_nl, 32, 32, NARROW_BK>(device bfloat*, device block_iq4_nl*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_iq4_nl_staged_256x32")]] kernel void mpp_staged_kernel<block_iq4_nl, 256, 32, NARROW_BK>(device bfloat*, device block_iq4_nl*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 template [[host_name("mpp_gemm_iq4_xs_staged")]] kernel void mpp_staged_kernel<block_iq4_xs, Q4K_TM, Q4K_TN, Q4K_BK>(device bfloat*, device block_iq4_xs*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_iq4_xs_staged_128x32")]] kernel void mpp_staged_kernel<block_iq4_xs, 128, 32, Q4K_BK>(device bfloat*, device block_iq4_xs*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_iq4_xs_staged_64x32")]] kernel void mpp_staged_kernel<block_iq4_xs, 64, 32, Q4K_BK>(device bfloat*, device block_iq4_xs*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_iq4_xs_staged_32x32")]] kernel void mpp_staged_kernel<block_iq4_xs, 32, 32, Q4K_BK>(device bfloat*, device block_iq4_xs*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_iq4_xs_staged_128x32")]] kernel void mpp_staged_kernel<block_iq4_xs, 128, 32, NARROW_BK>(device bfloat*, device block_iq4_xs*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_iq4_xs_staged_64x32")]] kernel void mpp_staged_kernel<block_iq4_xs, 64, 32, NARROW_BK>(device bfloat*, device block_iq4_xs*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_iq4_xs_staged_32x32")]] kernel void mpp_staged_kernel<block_iq4_xs, 32, 32, NARROW_BK>(device bfloat*, device block_iq4_xs*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_iq4_xs_staged_256x32")]] kernel void mpp_staged_kernel<block_iq4_xs, 256, 32, NARROW_BK>(device bfloat*, device block_iq4_xs*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 template [[host_name("mpp_gemm_iq3_s_staged")]] kernel void mpp_staged_kernel<block_iq3_s, Q4K_TM, Q4K_TN, Q4K_BK>(device bfloat*, device block_iq3_s*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_iq3_s_staged_128x32")]] kernel void mpp_staged_kernel<block_iq3_s, 128, 32, Q4K_BK>(device bfloat*, device block_iq3_s*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_iq3_s_staged_64x32")]] kernel void mpp_staged_kernel<block_iq3_s, 64, 32, Q4K_BK>(device bfloat*, device block_iq3_s*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
-template [[host_name("mpp_gemm_iq3_s_staged_32x32")]] kernel void mpp_staged_kernel<block_iq3_s, 32, 32, Q4K_BK>(device bfloat*, device block_iq3_s*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_iq3_s_staged_128x32")]] kernel void mpp_staged_kernel<block_iq3_s, 128, 32, NARROW_BK>(device bfloat*, device block_iq3_s*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_iq3_s_staged_64x32")]] kernel void mpp_staged_kernel<block_iq3_s, 64, 32, NARROW_BK>(device bfloat*, device block_iq3_s*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_iq3_s_staged_32x32")]] kernel void mpp_staged_kernel<block_iq3_s, 32, 32, NARROW_BK>(device bfloat*, device block_iq3_s*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
+template [[host_name("mpp_gemm_iq3_s_staged_256x32")]] kernel void mpp_staged_kernel<block_iq3_s, 256, 32, NARROW_BK>(device bfloat*, device block_iq3_s*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 
 // Activation rows the matvec takes at once, and output rows per threadgroup.
 #define MV_MAX_M 8

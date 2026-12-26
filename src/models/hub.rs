@@ -8,9 +8,64 @@ pub struct PullConfig {
     pub repo_id: String,
     pub dest_name: String,
     pub models_dir: PathBuf,
-    pub token: Option<String>,
+    pub token: Option<Token>,
     pub force: bool,
     pub variant: Option<String>,
+}
+
+/// A Hugging Face token and where it was found, which `pull` prints so that
+/// a refused token can be traced to the place that supplied it.
+pub struct Token {
+    pub value: String,
+    pub source: String,
+}
+
+/// The token of a command: the `--token` flag, then `HF_TOKEN`, then
+/// `HUGGING_FACE_HUB_TOKEN`, then the file `huggingface-cli login` saves
+/// ([`stored_token_path`]). `None` when none of them holds one.
+pub fn resolve_token(flag: Option<String>) -> Option<Token> {
+    resolve_token_from(flag, |key| std::env::var(key).ok())
+}
+
+fn resolve_token_from(flag: Option<String>, env: impl Fn(&str) -> Option<String>) -> Option<Token> {
+    if let Some(value) = flag {
+        return Some(Token {
+            value,
+            source: "--token".to_string(),
+        });
+    }
+    for key in ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"] {
+        if let Some(value) = env(key).filter(|v| !v.is_empty()) {
+            return Some(Token {
+                value,
+                source: key.to_string(),
+            });
+        }
+    }
+    let path = stored_token_path(&env)?;
+    let value = std::fs::read_to_string(&path).ok()?.trim().to_string();
+    (!value.is_empty()).then(|| Token {
+        value,
+        source: path.display().to_string(),
+    })
+}
+
+/// Where the Hugging Face tooling keeps a saved token, by its own rules:
+/// `HF_TOKEN_PATH`, else `token` under `HF_HOME`, else under `huggingface`
+/// in `XDG_CACHE_HOME`, else in `~/.cache`. `None` when no variable names a
+/// place and there is no home directory.
+fn stored_token_path(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let set = |key: &str| env(key).filter(|v| !v.is_empty());
+    if let Some(path) = set("HF_TOKEN_PATH") {
+        return Some(PathBuf::from(path));
+    }
+    let hf_home = set("HF_HOME").map(PathBuf::from).or_else(|| {
+        set("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| set("HOME").map(|home| PathBuf::from(home).join(".cache")))
+            .map(|cache| cache.join("huggingface"))
+    })?;
+    Some(hf_home.join("token"))
 }
 
 struct GgufVariant {
@@ -410,9 +465,10 @@ pub fn pull(config: &PullConfig) -> anyhow::Result<()> {
 
     println!("Repository : {}", config.repo_id);
     println!("Destination: {}", dest.display());
-    if config.token.is_some() {
-        println!("Auth       : token provided");
+    if let Some(token) = &config.token {
+        println!("Auth       : token from {}", token.source);
     }
+    let token = config.token.as_ref().map(|t| t.value.as_str());
     println!();
 
     let client = reqwest::blocking::Client::builder()
@@ -432,7 +488,7 @@ pub fn pull(config: &PullConfig) -> anyhow::Result<()> {
 
     print!("Fetching file list...");
     std::io::stdout().flush().ok();
-    let all_files = list_repo_files(&client, &config.repo_id, config.token.as_deref())?;
+    let all_files = list_repo_files(&client, &config.repo_id, token)?;
     println!();
 
     let (gguf_files, mut metadata_files): (Vec<_>, Vec<_>) = all_files
@@ -513,8 +569,7 @@ pub fn pull(config: &PullConfig) -> anyhow::Result<()> {
             // the worst moment to find out.
             if let Some((first, _)) = variant_files.first() {
                 let url = format!("{}/{}/resolve/main/{}", HF_ENDPOINT, config.repo_id, first);
-                let verdict =
-                    crate::models::gguf_probe::probe_remote(&client, &url, config.token.as_deref());
+                let verdict = crate::models::gguf_probe::probe_remote(&client, &url, token);
                 if let Some(line) = verdict.composition_line() {
                     println!("  Header: {line}");
                 }
@@ -627,7 +682,7 @@ pub fn pull(config: &PullConfig) -> anyhow::Result<()> {
             &config.repo_id,
             &dest.join(filename),
             (*size > 0).then_some(*size),
-            config.token.as_deref(),
+            token,
         ) {
             Ok(()) => downloaded_files.push(filename.clone()),
             Err(e) => {
@@ -693,7 +748,7 @@ fn list_repo_files(
     }
     let resp = builder.send()?;
     let status = resp.status().as_u16();
-    check_status(status, repo_id)?;
+    check_status(status, repo_id, token.is_some())?;
 
     let json: serde_json::Value = resp.json()?;
     let siblings = json["siblings"].as_array().ok_or_else(|| {
@@ -893,7 +948,11 @@ async fn fetch_from(client: &reqwest::Client, fetch: Fetch<'_>) -> Result<(), Fe
             0,
             resp.content_length().or(expected),
         ),
-        other => return Err(FetchError::Fatal(check_status(other, repo_id).unwrap_err())),
+        other => {
+            return Err(FetchError::Fatal(
+                check_status(other, repo_id, token.is_some()).unwrap_err(),
+            ));
+        }
     };
 
     let mut last_tick = Instant::now();
@@ -989,14 +1048,20 @@ fn fmt_size_f(bytes: u64) -> String {
     }
 }
 
-fn check_status(status: u16, repo_id: &str) -> anyhow::Result<()> {
+fn check_status(status: u16, repo_id: &str, sent_token: bool) -> anyhow::Result<()> {
     match status {
         200..=299 => Ok(()),
+        401 if sent_token => anyhow::bail!(
+            "Hugging Face refused the token sent for '{repo_id}': it may have expired or been \
+             revoked.\n\
+             Replace it where it came from, or create one at \
+             https://huggingface.co/settings/tokens and pass it with --token <TOKEN>."
+        ),
         401 => anyhow::bail!(
             "Authentication required for '{repo_id}'.\n\
              Create a token at https://huggingface.co/settings/tokens, then:\n\
                oxydllm pull {repo_id} --token <TOKEN>\n\
-             or set the HF_TOKEN environment variable."
+             or set the HF_TOKEN environment variable, or save it with `huggingface-cli login`."
         ),
         403 => anyhow::bail!(
             "Access denied to '{repo_id}': this model requires accepting a license.\n\
@@ -1012,6 +1077,96 @@ fn check_status(status: u16, repo_id: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn found(token: Option<Token>) -> Option<(String, String)> {
+        token.map(|t| (t.value, t.source))
+    }
+
+    /// Contract: the token a command uses is the flag's, else a variable's,
+    /// else the one saved on disk, in that order, and its source is named.
+    ///
+    /// The saved one is what `huggingface-cli login` leaves: a gated pull
+    /// without `--token` or `HF_TOKEN` answered 401 beside a valid saved token
+    /// (2026-12-26).
+    #[test]
+    fn the_token_is_the_flags_then_a_variables_then_the_saved_one() {
+        let home = tempfile::tempdir().unwrap();
+        let saved = home.path().join("token");
+        std::fs::write(&saved, "hf_saved\n").unwrap();
+        let hf_home = home.path().to_string_lossy().to_string();
+        let env = |with_variable: bool| {
+            let hf_home = hf_home.clone();
+            move |key: &str| match key {
+                "HF_HOME" => Some(hf_home.clone()),
+                "HUGGING_FACE_HUB_TOKEN" if with_variable => Some("hf_variable".to_string()),
+                _ => None,
+            }
+        };
+
+        assert_eq!(
+            found(resolve_token_from(Some("hf_flag".to_string()), env(true))),
+            Some(("hf_flag".to_string(), "--token".to_string()))
+        );
+        assert_eq!(
+            found(resolve_token_from(None, env(true))),
+            Some((
+                "hf_variable".to_string(),
+                "HUGGING_FACE_HUB_TOKEN".to_string()
+            ))
+        );
+        assert_eq!(
+            found(resolve_token_from(None, env(false))),
+            Some(("hf_saved".to_string(), saved.display().to_string()))
+        );
+    }
+
+    /// Contract: a variable set to nothing, a missing file and an empty file
+    /// each give no token rather than an empty one, which Hugging Face would
+    /// refuse on a public repository too.
+    #[test]
+    fn nothing_to_read_gives_no_token() {
+        let home = tempfile::tempdir().unwrap();
+        let hf_home = home.path().to_string_lossy().to_string();
+        let env = |key: &str| match key {
+            "HF_HOME" => Some(hf_home.clone()),
+            "HF_TOKEN" => Some(String::new()),
+            _ => None,
+        };
+
+        assert!(resolve_token_from(None, env).is_none(), "missing file");
+        std::fs::write(home.path().join("token"), "\n").unwrap();
+        assert!(resolve_token_from(None, env).is_none(), "empty file");
+        assert!(resolve_token_from(None, |_| None).is_none(), "no home");
+    }
+
+    /// Contract: the saved token is looked for where the Hugging Face tooling
+    /// writes it: `HF_TOKEN_PATH`, else under `HF_HOME`, else under
+    /// `XDG_CACHE_HOME`, else under `~/.cache`.
+    #[test]
+    fn the_saved_token_is_where_the_hugging_face_tooling_keeps_it() {
+        let path = |set: &[(&str, &str)]| {
+            stored_token_path(|key| {
+                set.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| value.to_string())
+            })
+        };
+        let all = [
+            ("HF_TOKEN_PATH", "/a/tok"),
+            ("HF_HOME", "/b"),
+            ("XDG_CACHE_HOME", "/c"),
+            ("HOME", "/d"),
+        ];
+
+        assert_eq!(path(&all), Some(PathBuf::from("/a/tok")));
+        assert_eq!(path(&all[1..]), Some(PathBuf::from("/b/token")));
+        assert_eq!(path(&all[2..]), Some(PathBuf::from("/c/huggingface/token")));
+        assert_eq!(
+            path(&all[3..]),
+            Some(PathBuf::from("/d/.cache/huggingface/token"))
+        );
+        assert_eq!(path(&[]), None);
+    }
 
     #[test]
     fn strip_split_suffix_removes_shard_numbers() {

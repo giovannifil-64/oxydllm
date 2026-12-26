@@ -149,7 +149,8 @@ Commands:
 Download options (pull):
   --models-dir <DIR>           Destination directory (default: ~/.oxydllm/models/)
   --name <NAME>                Folder name override (default: model name)
-  --token <TOKEN>              HuggingFace token for gated models
+  --token <TOKEN>              HuggingFace token for gated models (default: HF_TOKEN, then
+                               the one saved by `huggingface-cli login`)
   --variant <FORMAT>           GGUF variant to download (e.g. Q4_K_M); skips interactive prompt
   --force                      Overwrite if model already exists
 
@@ -1490,10 +1491,7 @@ fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             });
             let dest_name = pull_args.name.unwrap_or_else(|| pull_args.repo_id.clone());
-            let token = pull_args
-                .token
-                .or_else(|| std::env::var("HF_TOKEN").ok())
-                .or_else(|| std::env::var("HUGGING_FACE_HUB_TOKEN").ok());
+            let token = models::hub::resolve_token(pull_args.token);
             if !pull_args.models_dir.exists() {
                 std::fs::create_dir_all(&pull_args.models_dir)?;
             }
@@ -1512,10 +1510,7 @@ fn main() -> anyhow::Result<()> {
                 print_usage();
                 std::process::exit(1);
             });
-            let token = est_args
-                .token
-                .or_else(|| std::env::var("HF_TOKEN").ok())
-                .or_else(|| std::env::var("HUGGING_FACE_HUB_TOKEN").ok());
+            let token = models::hub::resolve_token(est_args.token).map(|t| t.value);
             models::estimate::run_estimate(&models::estimate::EstimateArgs {
                 model: est_args.model,
                 models_dir: est_args.models_dir,

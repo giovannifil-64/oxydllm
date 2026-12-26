@@ -97,11 +97,15 @@ kernel void mpp_gemm_bf16_nt(
 // columns for one k, 4-bit interleaved by AWQ_PACK_ORDER; GPTQ: word packs
 // PACK_FACTOR k-positions for one column, zero stored as z-1).
 
+// `row0` is the first row a dispatch of the staged GEMM serves and `m` the
+// row it stops before, since the host cuts the rows of a prompt across
+// dispatches of different tiles; every other kernel starts at row zero.
 struct MppQuantGemmParams {
     int m;
     int n;
     int k;
     int group_shift;
+    int row0;
 };
 
 constant constexpr int QBK = 64;
@@ -262,30 +266,29 @@ inline char4 ld4s(device const int8_t* p) {
     return char4(*(device const packed_char4*)p);
 }
 
-// Each `dequant32` writes the weights `j0 .. j0 + limit` of one block to
-// `out[i * stride]`, which is one column of the staged tile. The bytes come in
+// Each `dequant32` writes the 32 weights from `j0` of one block to
+// `out[i * stride]`, which is one column of the staged tile. A row is a whole
+// number of blocks and a k step a multiple of 32, so a span is never partial
+// and no write tests a bound: the test each weight once carried took a sixth
+// to a fifth of the staged GEMM's time. The bytes come in
 // four at a time through packed loads, which take any address: several of
 // these blocks are 18, 22, 34 or 110 bytes long, so a four-byte load at a
 // block boundary is unaligned every other block. A block of 32 is one span,
 // so `j0` is zero for those and the span is the block.
-inline void dequant32(device const block_q4_0* blk, uint j0, threadgroup bfloat* out, uint stride, uint limit) {
+inline void dequant32(device const block_q4_0* blk, uint j0, threadgroup bfloat* out, uint stride) {
     const float d = float(blk->d);
     for (uint c = 0; c < 4u; ++c) {
         const uchar4 b = ld4u(blk->qs + 4u * c);
         for (uint i = 0; i < 4u; ++i) {
             const uint lo = 4u * c + i;
             const uint hi = lo + 16u;
-            if (lo < limit) {
-                out[lo * stride] = bfloat(d * (float(b[i] & 0xFu) - 8.0f));
-            }
-            if (hi < limit) {
-                out[hi * stride] = bfloat(d * (float(b[i] >> 4) - 8.0f));
-            }
+            out[lo * stride] = bfloat(d * (float(b[i] & 0xFu) - 8.0f));
+            out[hi * stride] = bfloat(d * (float(b[i] >> 4) - 8.0f));
         }
     }
 }
 
-inline void dequant32(device const block_q4_1* blk, uint j0, threadgroup bfloat* out, uint stride, uint limit) {
+inline void dequant32(device const block_q4_1* blk, uint j0, threadgroup bfloat* out, uint stride) {
     const float d = float(blk->d);
     const float m = float(blk->m);
     for (uint c = 0; c < 4u; ++c) {
@@ -293,17 +296,13 @@ inline void dequant32(device const block_q4_1* blk, uint j0, threadgroup bfloat*
         for (uint i = 0; i < 4u; ++i) {
             const uint lo = 4u * c + i;
             const uint hi = lo + 16u;
-            if (lo < limit) {
-                out[lo * stride] = bfloat(d * float(b[i] & 0xFu) + m);
-            }
-            if (hi < limit) {
-                out[hi * stride] = bfloat(d * float(b[i] >> 4) + m);
-            }
+            out[lo * stride] = bfloat(d * float(b[i] & 0xFu) + m);
+            out[hi * stride] = bfloat(d * float(b[i] >> 4) + m);
         }
     }
 }
 
-inline void dequant32(device const block_q5_0* blk, uint j0, threadgroup bfloat* out, uint stride, uint limit) {
+inline void dequant32(device const block_q5_0* blk, uint j0, threadgroup bfloat* out, uint stride) {
     const float d = float(blk->d);
     const uint qh = le_word(blk->qh);
     for (uint c = 0; c < 4u; ++c) {
@@ -311,19 +310,15 @@ inline void dequant32(device const block_q5_0* blk, uint j0, threadgroup bfloat*
         for (uint i = 0; i < 4u; ++i) {
             const uint lo = 4u * c + i;
             const uint hi = lo + 16u;
-            if (lo < limit) {
-                const uint q = (b[i] & 0xFu) | (((qh >> lo) & 1u) << 4);
-                out[lo * stride] = bfloat(d * (float(q) - 16.0f));
-            }
-            if (hi < limit) {
-                const uint q = (b[i] >> 4) | (((qh >> hi) & 1u) << 4);
-                out[hi * stride] = bfloat(d * (float(q) - 16.0f));
-            }
+            const uint q_lo = (b[i] & 0xFu) | (((qh >> lo) & 1u) << 4);
+            const uint q_hi = (b[i] >> 4) | (((qh >> hi) & 1u) << 4);
+            out[lo * stride] = bfloat(d * (float(q_lo) - 16.0f));
+            out[hi * stride] = bfloat(d * (float(q_hi) - 16.0f));
         }
     }
 }
 
-inline void dequant32(device const block_q5_1* blk, uint j0, threadgroup bfloat* out, uint stride, uint limit) {
+inline void dequant32(device const block_q5_1* blk, uint j0, threadgroup bfloat* out, uint stride) {
     const float d = float(blk->d);
     const float m = float(blk->m);
     const uint qh = le_word(blk->qh);
@@ -332,27 +327,21 @@ inline void dequant32(device const block_q5_1* blk, uint j0, threadgroup bfloat*
         for (uint i = 0; i < 4u; ++i) {
             const uint lo = 4u * c + i;
             const uint hi = lo + 16u;
-            if (lo < limit) {
-                const uint q = (b[i] & 0xFu) | (((qh >> lo) & 1u) << 4);
-                out[lo * stride] = bfloat(d * float(q) + m);
-            }
-            if (hi < limit) {
-                const uint q = (b[i] >> 4) | (((qh >> hi) & 1u) << 4);
-                out[hi * stride] = bfloat(d * float(q) + m);
-            }
+            const uint q_lo = (b[i] & 0xFu) | (((qh >> lo) & 1u) << 4);
+            const uint q_hi = (b[i] >> 4) | (((qh >> hi) & 1u) << 4);
+            out[lo * stride] = bfloat(d * float(q_lo) + m);
+            out[hi * stride] = bfloat(d * float(q_hi) + m);
         }
     }
 }
 
-inline void dequant32(device const block_q8_0* blk, uint j0, threadgroup bfloat* out, uint stride, uint limit) {
+inline void dequant32(device const block_q8_0* blk, uint j0, threadgroup bfloat* out, uint stride) {
     const float d = float(blk->d);
     for (uint c = 0; c < 8u; ++c) {
         const char4 b = ld4s(blk->qs + 4u * c);
         for (uint i = 0; i < 4u; ++i) {
             const uint e = 4u * c + i;
-            if (e < limit) {
-                out[e * stride] = bfloat(d * float(b[i]));
-            }
+            out[e * stride] = bfloat(d * float(b[i]));
         }
     }
 }
@@ -360,7 +349,7 @@ inline void dequant32(device const block_q8_0* blk, uint j0, threadgroup bfloat*
 // Q2_K: two bits per weight, four groups of thirty-two per half of the
 // block sharing a byte with a shift of two per group; a four-bit scale and a
 // four-bit offset per sixteen weights.
-inline void dequant32(device const block_q2_K* blk, uint j0, threadgroup bfloat* out, uint stride, uint limit) {
+inline void dequant32(device const block_q2_K* blk, uint j0, threadgroup bfloat* out, uint stride) {
     const float d = float(blk->d);
     const float dmin = float(blk->dmin);
     const uint h = j0 / 128u;
@@ -380,9 +369,7 @@ inline void dequant32(device const block_q2_K* blk, uint j0, threadgroup bfloat*
         const float ml = first ? ml0 : ml1;
         for (uint i = 0; i < 4u; ++i) {
             const uint e = 4u * c + i;
-            if (e < limit) {
-                out[e * stride] = bfloat(dl * float((b[i] >> shift) & 3u) - ml);
-            }
+            out[e * stride] = bfloat(dl * float((b[i] >> shift) & 3u) - ml);
         }
     }
 }
@@ -390,7 +377,7 @@ inline void dequant32(device const block_q2_K* blk, uint j0, threadgroup bfloat*
 // Q3_K: two low bits in `qs` as Q2_K lays them, a third bit in `hmask` at
 // bit `4 * half + group` of the weight's byte, and sixteen six-bit scales
 // packed into twelve bytes the way ggml unpacks them.
-inline void dequant32(device const block_q3_K* blk, uint j0, threadgroup bfloat* out, uint stride, uint limit) {
+inline void dequant32(device const block_q3_K* blk, uint j0, threadgroup bfloat* out, uint stride) {
     const float d = float(blk->d);
     const uint kmask1 = 0x03030303u;
     const uint kmask2 = 0x0f0f0f0fu;
@@ -416,18 +403,16 @@ inline void dequant32(device const block_q3_K* blk, uint j0, threadgroup bfloat*
         const float sc = c < 4u ? s0 : s1;
         for (uint i = 0; i < 4u; ++i) {
             const uint e = 4u * c + i;
-            if (e < limit) {
-                const int low = int((b[i] >> shift) & 3u);
-                const int val = low - ((hm[i] & m) ? 0 : 4);
-                out[e * stride] = bfloat(sc * float(val));
-            }
+            const int low = int((b[i] >> shift) & 3u);
+            const int val = low - ((hm[i] & m) ? 0 : 4);
+            out[e * stride] = bfloat(sc * float(val));
         }
     }
 }
 
 // Q5_K: Q4_K's nibbles and scales, with a fifth bit per weight in `qh` at bit
 // `2 * span + half` of the weight's byte.
-inline void dequant32(device const block_q5_K* blk, uint j0, threadgroup bfloat* out, uint stride, uint limit) {
+inline void dequant32(device const block_q5_K* blk, uint j0, threadgroup bfloat* out, uint stride) {
     const uint g = j0 / 64u;
     const uint half_ = (j0 % 64u) / 32u;
     float sc, mn;
@@ -442,10 +427,8 @@ inline void dequant32(device const block_q5_K* blk, uint j0, threadgroup bfloat*
         const uchar4 hq = ld4u(blk->qh + 4u * c);
         for (uint i = 0; i < 4u; ++i) {
             const uint e = 4u * c + i;
-            if (e < limit) {
-                const uint q = ((b[i] >> shift) & 0xFu) + ((hq[i] & u) ? 16u : 0u);
-                out[e * stride] = bfloat(dl * float(q) - ml);
-            }
+            const uint q = ((b[i] >> shift) & 0xFu) + ((hq[i] & u) ? 16u : 0u);
+            out[e * stride] = bfloat(dl * float(q) - ml);
         }
     }
 }
@@ -567,25 +550,21 @@ inline void put(threadgroup bfloat* out, float v) { *out = bfloat(v); }
 inline void put(thread float* out, float v) { *out = v; }
 
 template <typename Out>
-inline void dequant32(device const block_iq4_nl* blk, uint j0, Out out, uint stride, uint limit) {
+inline void dequant32(device const block_iq4_nl* blk, uint j0, Out out, uint stride) {
     const float d = float(blk->d);
     for (uint c = 0; c < 4u; ++c) {
         const uchar4 b = ld4u(blk->qs + 4u * c);
         for (uint i = 0; i < 4u; ++i) {
             const uint lo = 4u * c + i;
             const uint hi = lo + 16u;
-            if (lo < limit) {
-                put(out + lo * stride, d * float(kvalues_iq4nl[b[i] & 0xFu]));
-            }
-            if (hi < limit) {
-                put(out + hi * stride, d * float(kvalues_iq4nl[b[i] >> 4]));
-            }
+            put(out + lo * stride, d * float(kvalues_iq4nl[b[i] & 0xFu]));
+            put(out + hi * stride, d * float(kvalues_iq4nl[b[i] >> 4]));
         }
     }
 }
 
 template <typename Out>
-inline void dequant32(device const block_iq4_xs* blk, uint j0, Out out, uint stride, uint limit) {
+inline void dequant32(device const block_iq4_xs* blk, uint j0, Out out, uint stride) {
     const float d = float(blk->d);
     const uint ib = j0 / 32u;
     const uint scales_h = uint(blk->scales_h);
@@ -598,12 +577,8 @@ inline void dequant32(device const block_iq4_xs* blk, uint j0, Out out, uint str
         for (uint i = 0; i < 4u; ++i) {
             const uint lo = 4u * c + i;
             const uint hi = lo + 16u;
-            if (lo < limit) {
-                put(out + lo * stride, dl * float(kvalues_iq4nl[b[i] & 0xFu]));
-            }
-            if (hi < limit) {
-                put(out + hi * stride, dl * float(kvalues_iq4nl[b[i] >> 4]));
-            }
+            put(out + lo * stride, dl * float(kvalues_iq4nl[b[i] & 0xFu]));
+            put(out + hi * stride, dl * float(kvalues_iq4nl[b[i] >> 4]));
         }
     }
 }
@@ -612,7 +587,7 @@ inline void dequant32(device const block_iq4_xs* blk, uint j0, Out out, uint str
 // bytes of `qs`, each extended to nine bits by one bit of the span's `qh`
 // byte, into the grid, with the signs of its eight weights in one byte.
 template <typename Out>
-inline void dequant32(device const block_iq3_s* blk, uint j0, Out out, uint stride, uint limit) {
+inline void dequant32(device const block_iq3_s* blk, uint j0, Out out, uint stride) {
     const float d = float(blk->d);
     const uint ib32 = j0 / 32u;
     const uint sc = uint(blk->scales[ib32 / 2u]);
@@ -629,14 +604,10 @@ inline void dequant32(device const block_iq3_s* blk, uint j0, Out out, uint stri
         for (uint j = 0; j < 4u; ++j) {
             const uint e1 = 8u * l + j;
             const uint e2 = e1 + 4u;
-            if (e1 < limit) {
-                const float w = float((g1 >> (8u * j)) & 0xFFu);
-                put(out + e1 * stride, db * ((s & kmask_iq2xs[j]) ? -w : w));
-            }
-            if (e2 < limit) {
-                const float w = float((g2 >> (8u * j)) & 0xFFu);
-                put(out + e2 * stride, db * ((s & kmask_iq2xs[j + 4u]) ? -w : w));
-            }
+            const float w1 = float((g1 >> (8u * j)) & 0xFFu);
+            const float w2 = float((g2 >> (8u * j)) & 0xFFu);
+            put(out + e1 * stride, db * ((s & kmask_iq2xs[j]) ? -w1 : w1));
+            put(out + e2 * stride, db * ((s & kmask_iq2xs[j + 4u]) ? -w2 : w2));
         }
     }
 }
@@ -661,8 +632,7 @@ inline void stage_tile(
         const uint k_start = uint(k0) + sub * 32u;
         device const Block* blk = weight + (uint(col0) + col) * blocks_per_row + k_start / be;
         const uint j0 = k_start % be;
-        const int limit = min(32, bk - int(sub * 32u));
-        dequant32(blk, j0, sB + sub * 32u * uint(tn_stride) + col, uint(tn_stride), uint(limit));
+        dequant32(blk, j0, sB + sub * 32u * uint(tn_stride) + col, uint(tn_stride));
     }
 }
 
@@ -707,9 +677,6 @@ inline void stage_tile(
         const uint shift = ((j0 % 64u) / 32u) * 4u;
         for (uint l = 0; l < 32u; l += 4u) {
             uint kk = sub * 32u + l;
-            if (int(kk) >= bk) {
-                break;
-            }
             const uint word = qs[l / 4u];
             threadgroup bfloat* out = sB + kk * uint(tn_stride) + col;
             out[0] = bfloat(dl * float((word >> shift) & 0xFu) - ml);
@@ -753,9 +720,6 @@ inline void stage_tile(
         uint shift_h = 2u * g;
         for (uint l = 0; l < 32u; l += 4u) {
             uint kk = sub * 32u + l;
-            if (int(kk) >= bk) {
-                break;
-            }
             const packed_uchar4 lo = ql[l / 4u];
             const packed_uchar4 hi = qh[l / 4u];
             const float ds = d * float(sc[l / 16u]);
@@ -785,7 +749,7 @@ inline void gemm_staged(
         TMS, TNS, BKS, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
 
-    int row0 = int(tgid.y) * TMS;
+    int row0 = p.row0 + int(tgid.y) * TMS;
     int col0 = int(tgid.x) * TNS;
     int tm = min(TMS, p.m - row0);
     int tn = min(TNS, p.n - col0);
@@ -837,9 +801,10 @@ inline void gemm_staged(
     }
 }
 
-// The staged GEMM of every block type, in the five tiles the host picks by
-// row count and width (see `StagedTile` in metal_ops.rs): neither the tile
-// nor the k step touches the bits, since each reduces k in the same order.
+// The staged GEMM of every block type, in the five tiles the host cuts the
+// rows of a prompt across (see `StagedTile` in metal_ops.rs): neither the
+// tile nor the k step touches the bits, since each reduces k in the same
+// order.
 template <typename BLOCK, int TM, int TN, int BK>
 kernel void mpp_staged_kernel(
     device bfloat*      a       [[buffer(0)]],
@@ -954,7 +919,7 @@ inline void matvec_owned(
     }
     for (uint s = lane; s < spans; s += 32u) {
         float w[32];
-        dequant32(wrow + s / SPB, (s % SPB) * 32u, w, 1u, 32u);
+        dequant32(wrow + s / SPB, (s % SPB) * 32u, w, 1u);
         device const bfloat4* xa = (device const bfloat4*)(a + s * 32u);
 #pragma clang loop unroll(full)
         for (uint r = 0; r < M; ++r) {
@@ -1024,7 +989,7 @@ inline void gather_owned(
     device bfloat* orow = out + t * k;
     for (uint s = lane; s < k / 32u; s += 32u) {
         float w[32];
-        dequant32(wrow + s / SPB, (s % SPB) * 32u, w, 1u, 32u);
+        dequant32(wrow + s / SPB, (s % SPB) * 32u, w, 1u);
         for (uint i = 0; i < 32u; ++i) {
             orow[s * 32u + i] = bfloat(w[i]);
         }

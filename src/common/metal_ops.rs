@@ -2887,24 +2887,23 @@ struct MppGemmParams {
 const MPP_GEMM_TILE: usize = 64;
 
 /// The tile of the staged GEMM, rows of the activation by columns of the
-/// weight one threadgroup serves, which the host picks by row count and by
-/// the width of the weight. The tile never touches the bits, since every
-/// tile reduces `k` in the same order (the row-invariance tests hold a row
-/// through each tile against the row alone), so the choice is speed alone.
+/// weight one threadgroup serves. The tile never touches the bits, since
+/// every tile reduces `k` in the same order (the row-invariance tests hold a
+/// row through each tile against the row alone), so which tiles serve a
+/// prompt is a matter of speed alone, decided by [`StagedTile::cut`].
 ///
-/// A staged tile of the weight is dequantized once for the rows of its
-/// threadgroup, so the taller the tile the less the dequantization costs
-/// per multiply; the accumulator of a threadgroup holds 8192 products, which
-/// is 128 rows by 64 columns or 256 by 32. Measured on an M5 on 2026-12-26
-/// on the shapes of three checkpoints, a long prefill runs 3 to 45% faster
-/// through 256x32 than through 128x64, by format and row count, except
-/// where the weight is wider than about ten thousand outputs and the rows
-/// pass 512: there the narrow tile reads the activation for twice as many
-/// column tiles and 128x64 is up to a quarter faster. A short prefill takes
-/// the shorter tiles, whose matmul would otherwise be mostly padding
-/// (2026-10-30: sixteen rows in two fifths of the time of 128x64). The grid
-/// is derived from the tile, so a kernel retuned to another one cannot
-/// leave rows or columns uncomputed.
+/// Two costs decide it, both measured on an M5 on 2026-12-26 on the shapes
+/// of four checkpoints. A staged tile of the weight is dequantized once for
+/// the rows of its threadgroup, so a taller tile pays less of it per
+/// multiply: the accumulator of a threadgroup holds 8192 products, 128 rows
+/// by 64 columns or 256 by 32, and 256x32 is 8 to 15% faster than 128x64 at
+/// 1024 rows, except on a weight wider than about ten thousand outputs past
+/// 512 rows, where 128x64 measured up to a half faster. And a tile that is
+/// not full costs nearly what a full one costs (257 rows through 256x32 take
+/// 1.86 times the 256), so the rows under the last whole tile go to shorter
+/// tiles instead of one more tall one. The grid of a dispatch is derived
+/// from its tile, so a kernel retuned to another one cannot leave rows or
+/// columns uncomputed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StagedTile {
     M128N64,
@@ -2921,14 +2920,41 @@ impl StagedTile {
     /// Rows up to which the 256x32 tile serves a weight of any width.
     const TALL_MAX_ROWS_WIDE: usize = 512;
 
-    fn for_shape(m: usize, n: usize) -> Self {
-        match m {
-            0..=32 => Self::M32N32,
-            33..=64 => Self::M64N32,
-            65..=128 => Self::M128N32,
-            _ if n <= Self::TALL_MAX_COLS || m <= Self::TALL_MAX_ROWS_WIDE => Self::M256N32,
-            _ => Self::M128N64,
-        }
+    /// The dispatches `m` rows through a weight of `n` outputs are cut into,
+    /// top to bottom, each a tile and how many rows of that tile.
+    ///
+    /// Whole tall tiles first, then the rows left under them, counted in
+    /// spans of 32: one tile of 32, 64 or 128 rows for up to four spans, 128
+    /// and 32 for five, 128 and 64 for six, one more tall tile for seven. As
+    /// measured, 128 and 32 are 20 to 30% faster than a 256 for 150 rows and
+    /// 128 and 64 are 8 to 16% faster for 180, while 64 and 32 lose up to
+    /// 11% to a single 128 for 70.
+    fn cut(m: usize, n: usize) -> Vec<(Self, usize)> {
+        let main = if n > Self::TALL_MAX_COLS && m > Self::TALL_MAX_ROWS_WIDE {
+            Self::M128N64
+        } else {
+            Self::M256N32
+        };
+        let spans = m.div_ceil(32);
+        let per_main = main.rows() / 32;
+        let (mut whole, rest) = (spans / per_main, spans % per_main);
+        let under: &[Self] = match rest {
+            0 => &[],
+            1 => &[Self::M32N32],
+            2 => &[Self::M64N32],
+            3 | 4 => &[Self::M128N32],
+            5 => &[Self::M128N32, Self::M32N32],
+            6 => &[Self::M128N32, Self::M64N32],
+            _ => {
+                whole += 1;
+                &[]
+            }
+        };
+        (whole > 0)
+            .then_some((main, whole))
+            .into_iter()
+            .chain(under.iter().map(|&tile| (tile, 1)))
+            .collect()
     }
 
     fn rows(self) -> usize {
@@ -3097,6 +3123,7 @@ struct MppQuantGemmParams {
     n: i32,
     k: i32,
     group_shift: i32,
+    row0: i32,
 }
 
 /// `x [m, k] @ dequant(qweight) [k, n]` on the TensorOps path, dequantizing
@@ -3458,35 +3485,38 @@ impl CustomOp1 for MppStagedMatmul {
         let device = x.device();
         let out_elems = m * n;
         let output = device.new_buffer(out_elems, DType::BF16, "mpp_staged_matmul")?;
-        let params = MppQuantGemmParams {
-            m: m as i32,
-            n: n as i32,
-            k: k as i32,
-            group_shift: 0,
-        };
-
-        let tile = StagedTile::for_shape(m, n);
-        let pipeline = get_or_compile_mpp_pipeline(device.device(), self.weight.kernel(tile))?;
         let encoder = device.command_encoder()?;
         let encoder = encoder.as_ref();
-        encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_input_buffer(0, Some(x.buffer()), x_l.start_offset() * 2);
         encoder.set_input_buffer(1, Some(&*self.weight.buffer), 0);
         encoder.set_output_buffer(2, Some(&*output), 0);
-        encoder.set_bytes(3, &params);
-
-        encoder.dispatch_thread_groups(
-            MTLSize {
-                width: n.div_ceil(tile.cols()),
-                height: m.div_ceil(tile.rows()),
-                depth: 1,
-            },
-            MTLSize {
-                width: 128,
-                height: 1,
-                depth: 1,
-            },
-        );
+        let mut row0 = 0;
+        for (tile, tile_rows) in StagedTile::cut(m, n) {
+            let end = (row0 + tile_rows * tile.rows()).min(m);
+            let params = MppQuantGemmParams {
+                m: end as i32,
+                n: n as i32,
+                k: k as i32,
+                group_shift: 0,
+                row0: row0 as i32,
+            };
+            let pipeline = get_or_compile_mpp_pipeline(device.device(), self.weight.kernel(tile))?;
+            encoder.set_compute_pipeline_state(&pipeline);
+            encoder.set_bytes(3, &params);
+            encoder.dispatch_thread_groups(
+                MTLSize {
+                    width: n.div_ceil(tile.cols()),
+                    height: tile_rows,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            row0 = end;
+        }
 
         Ok((
             MetalStorage::new(output, device.clone(), out_elems, DType::BF16),
@@ -3609,6 +3639,7 @@ impl CustomOp1 for MppOwnedMatvec {
             n: n as i32,
             k: k as i32,
             group_shift: 0,
+            row0: 0,
         };
 
         let pipeline = get_or_compile_mpp_pipeline(device.device(), kernel)?;
@@ -3906,6 +3937,7 @@ impl CustomOp1 for MppOwnedGather {
             n: n as i32,
             k: k as i32,
             group_shift: 0,
+            row0: 0,
         };
         let pipeline = get_or_compile_mpp_pipeline(device.device(), kernel)?;
         let encoder = device.command_encoder()?;
@@ -4046,6 +4078,7 @@ impl CustomOp1 for MppQuantMatmul {
             n: n as i32,
             k: k as i32,
             group_shift: group_size.trailing_zeros() as i32,
+            row0: 0,
         };
 
         let qw_sl = self.qweight.storage_and_layout();
@@ -8573,9 +8606,17 @@ mod quantized_matmul_floor {
     /// removed (3.1 TFLOPS at this shape): low enough to survive a busy machine
     /// or a slower GPU, high enough that a regression of that size fails here
     /// instead of quietly costing every user four times the prompt latency.
+    ///
+    /// A round is eight products read back once, and the first round over the
+    /// floor passes. Whatever shares the GPU only slows a round, the other
+    /// Metal tests of this suite on a hosted runner included, so one round
+    /// over the floor shows the kernel is fast and a kernel that regressed
+    /// never gives one. A single round measured 532 GFLOPS on the CI runner
+    /// beside three other Metal tests, and passed when run again.
     #[test]
     fn candle_quantized_matmul_stays_fast() {
         const FLOOR_GFLOPS: f64 = 750.0;
+        const ROUNDS: usize = 16;
         let Ok(dev) = Device::new_metal(0) else {
             return;
         };
@@ -8614,17 +8655,9 @@ mod quantized_matmul_floor {
         panic!(
             "quantized matmul stayed under {FLOOR_GFLOPS:.0} GFLOPS at {n}x{k} m={m} in each of {ROUNDS} rounds: {under:.0?}"
         );
-    ///
-    /// A round is eight products read back once, and the first round over the
-    /// floor passes. Whatever shares the GPU only slows a round, the other
-    /// Metal tests of this suite on a hosted runner included, so one round
-    /// over the floor shows the kernel is fast and a kernel that regressed
-    /// never gives one. A single round measured 532 GFLOPS on the CI runner
-    /// beside three other Metal tests, and passed when run again.
     }
 }
 
-        const ROUNDS: usize = 16;
 #[cfg(all(test, feature = "metal"))]
 mod decode_batch_scaling_tests {
     use super::*;
@@ -9458,9 +9491,9 @@ mod row_invariance_tests {
 
     /// Contract: the TensorOps GEMM over a staged quantized weight gives a
     /// row the same bits whatever rows share the forward, from one row to a
-    /// prefill's worth and through each of the tiles the host picks by row
-    /// count, which is what lets a prompt prefilled beside others, or behind
-    /// a cached prefix, get the logits it gets alone.
+    /// prefill's worth, through each of the short tiles and through two of
+    /// them cut one under the other, which is what lets a prompt prefilled
+    /// beside others, or behind a cached prefix, get the logits it gets alone.
     #[test]
     fn the_staged_gemm_gives_a_row_the_same_bits_in_any_batch() {
         let Ok(dev) = Device::new_metal(0) else {
@@ -9496,7 +9529,7 @@ mod row_invariance_tests {
                     &[n, k],
                 )
                 .unwrap();
-                for m in [1usize, 4, 33, 60, 100, 200] {
+                for m in [1usize, 4, 33, 70, 150, 180] {
                     let x = activations(m, k, &dev);
                     let batched = mpp_staged_matmul(&x, &staged).unwrap();
                     let bad = differing_rows(&batched, &x, |row| {
@@ -9511,13 +9544,39 @@ mod row_invariance_tests {
         }
     }
 
-    /// Contract: the two tiles of a long prefill, 256x32 and the 128x64 a
-    /// weight too wide for it takes past 512 rows, give a row the bits it
-    /// gets alone, at the tile boundaries and in the partial last tile. A
-    /// prompt prefilled in one chunk, in two, or behind a cached prefix
-    /// lands its rows in other tiles and must get the same logits.
+    /// Contract: the cut of a prompt's rows serves every row, starts no
+    /// dispatch past the last one and pads under 64 rows. A tile that is not
+    /// full costs what a full one costs, so the padding is what a prompt pays
+    /// for nothing.
+    #[test]
+    fn the_cut_serves_every_row_and_pads_under_64() {
+        for n in [1536usize, 18944] {
+            for m in 1..=1300usize {
+                let mut served = 0;
+                for (tile, tile_rows) in StagedTile::cut(m, n) {
+                    assert!(
+                        served < m && tile_rows > 0,
+                        "m={m} n={n}: a dispatch of {tile:?} serves no row"
+                    );
+                    served += tile_rows * tile.rows();
+                }
+                assert!(
+                    (m..m + 64).contains(&served),
+                    "m={m} n={n}: {served} rows served"
+                );
+            }
+        }
+    }
+
+    /// Contract: a long prefill, cut into whole 256x32 tiles (128x64 for a
+    /// weight too wide for them past 512 rows) and one or two shorter tiles
+    /// under them, gives a row the bits it gets alone, at the first and the
+    /// last row of every tile. A prompt prefilled in one chunk, in two, or
+    /// behind a cached prefix lands its rows in other tiles and must get the
+    /// same logits.
     #[test]
     fn the_long_prefill_tiles_give_a_row_the_bits_of_the_row_alone() {
+        use StagedTile::{M64N32, M128N32, M128N64, M256N32};
         let Ok(dev) = Device::new_metal(0) else {
             return;
         };
@@ -9527,13 +9586,32 @@ mod row_invariance_tests {
         if !mpp_gemm_available(md.device()) {
             return;
         }
-        for (n, k, m, tile) in [
-            (1536usize, 2048usize, 300usize, StagedTile::M256N32),
-            (1536, 2048, 600, StagedTile::M256N32),
-            (10496, 256, 300, StagedTile::M256N32),
-            (10496, 256, 600, StagedTile::M128N64),
+        for (n, k, m, cut) in [
+            (
+                1536usize,
+                2048usize,
+                300usize,
+                vec![(M256N32, 1), (M64N32, 1)],
+            ),
+            (
+                1536,
+                2048,
+                690,
+                vec![(M256N32, 2), (M128N32, 1), (M64N32, 1)],
+            ),
+            (10496, 256, 300, vec![(M256N32, 1), (M64N32, 1)]),
+            (10496, 256, 600, vec![(M128N64, 4), (M128N32, 1)]),
         ] {
-            assert_eq!(StagedTile::for_shape(m, n), tile, "[{n}x{k}] m={m}");
+            assert_eq!(StagedTile::cut(m, n), cut, "[{n}x{k}] m={m}");
+            let mut edges = Vec::new();
+            let mut row0 = 0;
+            for (tile, tile_rows) in cut {
+                for _ in 0..tile_rows {
+                    let end = (row0 + tile.rows()).min(m);
+                    edges.extend([row0, end - 1]);
+                    row0 = end;
+                }
+            }
             let w: Vec<f32> = (0..n * k)
                 .map(|i| (((i as u64).wrapping_mul(2654435761) % 97) as f32 - 48.0) * 0.02)
                 .collect();
@@ -9559,9 +9637,9 @@ mod row_invariance_tests {
                 .unwrap();
                 let x = activations(m, k, &dev);
                 let batched = mpp_staged_matmul(&x, &staged).unwrap();
-                let bad: Vec<usize> = [0, 127, 128, 255, 256, 257, 511, 512, m - 1]
-                    .into_iter()
-                    .filter(|&i| i < m)
+                let bad: Vec<usize> = edges
+                    .iter()
+                    .copied()
                     .filter(|&i| {
                         let alone =
                             mpp_staged_matmul(&x.narrow(0, i, 1).unwrap(), &staged).unwrap();

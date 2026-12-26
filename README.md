@@ -118,7 +118,7 @@ Not supported yet. Vision input (image + text prompt, text-only output) is the n
 
 Not supported yet. A cross-encoder scoring endpoint reusing the embeddings runtime is on the roadmap.
 
-Formats span BF16 safetensors, GGUF, AWQ/GPTQ, compressed-tensors INT4, FP8, and MXFP4, auto-detected per checkpoint.
+Formats span BF16 safetensors, GGUF, AWQ/GPTQ, compressed-tensors INT4, FP8, and MXFP4, auto-detected per checkpoint. A float checkpoint converted by MLX is an ordinary safetensors one and loads as such.
 
 > [!NOTE]
 > Qwen3, Qwen3.5, Qwen3.8, Gemma 4, the DeepSeek-R1 distills and gpt-oss have been tested with and without thinking enabled, with reasoning separated into `reasoning_content` in both streaming and non-streaming responses; a model that reasons whether or not it was asked (the R1 distills, gpt-oss) has its reasoning returned in `reasoning_content` unless the request sets `enable_thinking` to `false`, which drops it.
@@ -128,6 +128,7 @@ The following model families are not currently supported:
 - Mixtral (`MixtralForCausalLM`): uses `block_sparse_moe.experts.{e}.{w1,w2,w3}` tensor naming, not yet routed in the loader (the MoE infrastructure itself is in place via `Qwen3MoeForCausalLM` and `OlmoeForCausalLM`).
 - DeepSeek-V2/V3: Mixture-of-Experts plus Multi-head Latent Attention (MLA); MLA is not implemented yet.
 - GGUF MoE checkpoints: quant-per-expert tensor layout not yet wired, so `pull` refuses them from the header before downloading; safetensors MoE works.
+- Checkpoints quantized by MLX (the `-4bit`, `-8bit` and mixed repositories of `mlx-community` and LM Studio): their packing is not read yet, so `pull` refuses them from `config.json` before downloading (after 0.1.3, which fetches them and fails at load); the float MLX checkpoint or a GGUF of the same model loads.
 - Multimodal inference (vision+language) is not supported yet; text-only paths from some multimodal checkpoints may work.
 - Encoder-only models beyond the BERT/RoBERTa embedding family (e.g. ModernBERT-based granite-embedding r2)
 

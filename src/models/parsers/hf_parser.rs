@@ -37,8 +37,9 @@ use crate::common::rope::RopeScaling;
 /// unknown or known-unsupported, a required field (`hidden_size`,
 /// `num_hidden_layers`, `num_attention_heads`, `vocab_size`, the
 /// `linear_*` geometry of hybrid models) is missing, a hybrid
-/// `layer_types` entry is unrecognised, or the quantization config is
-/// unsupported ([`validate_quantization_config`]).
+/// `layer_types` entry is unrecognised, the checkpoint is quantized by MLX
+/// ([`mlx_quantized_reason`]), or the quantization config is unsupported
+/// ([`validate_quantization_config`]).
 pub fn parse(config_path: &str) -> Result<StandardTransformerConfig> {
     let raw = std::fs::read_to_string(config_path)
         .with_context(|| format!("Cannot read {config_path}"))?;
@@ -58,6 +59,9 @@ pub fn parse(config_path: &str) -> Result<StandardTransformerConfig> {
 
     let arch = v["architectures"][0].as_str().unwrap_or("Unknown");
     maybe_log_torch_dtype(&v);
+    if let Some(reason) = mlx_quantized_reason(&v) {
+        anyhow::bail!("{reason}");
+    }
     let quant_scheme = validate_quantization_config(&v["quantization_config"])?;
 
     if let Some(reason) = crate::models::arch_defaults::known_unsupported_reason(arch) {
@@ -487,6 +491,37 @@ fn parse_generation_eos(config_path: &str) -> Vec<u32> {
         Err(_) => return Vec::new(),
     };
     parse_eos(&v["eos_token_id"])
+}
+
+/// Why a checkpoint quantized by MLX cannot be loaded, or `None` for every
+/// other config.
+///
+/// MLX states its packing in a top-level `quantization` object (`bits`,
+/// `group_size`, `mode`, and an entry for each tensor packed differently),
+/// which no other exporter writes; recent conversions repeat it as
+/// `quantization_config` with no `quant_method`. Such a checkpoint holds
+/// each `weight` as packed `U32` words beside `scales` and `biases`, which
+/// no loader here reads, so left alone it fails on a tensor shape after the
+/// whole download. A float MLX checkpoint has no such object and loads as
+/// any safetensors one.
+pub fn mlx_quantized_reason(v: &Value) -> Option<String> {
+    let quantization = v.get("quantization")?.as_object()?;
+    let mode = quantization
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("affine");
+    let field = |name: &str| {
+        quantization
+            .get(name)
+            .and_then(Value::as_u64)
+            .map_or_else(|| "?".to_string(), |n| n.to_string())
+    };
+    Some(format!(
+        "the checkpoint is quantized by MLX ({mode}, {} bits, groups of {}), a packing that is \
+         not read yet. A float MLX checkpoint or a GGUF of the same model loads.",
+        field("bits"),
+        field("group_size")
+    ))
 }
 
 /// Maps `quantization_config` to the runtime [`QuantScheme`], rejecting
@@ -1193,6 +1228,63 @@ mod tests {
                 "expected a clean unsupported error for {arch}, got: {err}"
             );
         }
+    }
+
+    /// Contract: a checkpoint quantized by MLX is refused with its packing
+    /// named, whether its config carries MLX's `quantization` object alone or
+    /// repeats it as `quantization_config`.
+    ///
+    /// The second form has no `quant_method`, which reads as "not quantized":
+    /// the load then went on to packed `U32` weights and failed on "FFN shape
+    /// mismatch ... gate/up dim0 must both be 608", after `pull` had fetched
+    /// every file (Qwen2.5-0.5B-Instruct-4bit, 2026-12-26).
+    #[test]
+    fn an_mlx_quantized_checkpoint_is_refused_with_its_packing() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let packing = json!({"group_size": 64, "bits": 4});
+
+        for repeated in [false, true] {
+            let mut config = json!({
+                "architectures": ["Qwen2ForCausalLM"],
+                "hidden_size": 896,
+                "num_hidden_layers": 24,
+                "num_attention_heads": 14,
+                "num_key_value_heads": 2,
+                "vocab_size": 151936,
+                "quantization": packing
+            });
+            if repeated {
+                config["quantization_config"] = packing.clone();
+            }
+            fs::write(&config_path, config.to_string()).unwrap();
+            let err = match parse(config_path.to_str().unwrap()) {
+                Ok(_) => panic!("an MLX-quantized config parsed (repeated: {repeated})"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains("quantized by MLX (affine, 4 bits, groups of 64)"),
+                "the refusal does not name the packing (repeated: {repeated}): {err}"
+            );
+        }
+    }
+
+    /// Contract: only MLX's own `quantization` object marks a checkpoint as
+    /// quantized by MLX. A float MLX checkpoint has none, and the packings
+    /// that are read state theirs under `quantization_config`.
+    #[test]
+    fn only_the_mlx_quantization_object_marks_an_mlx_packing() {
+        let float = json!({"architectures": ["Qwen2ForCausalLM"], "torch_dtype": "bfloat16"});
+        let awq = json!({"quantization_config": {"quant_method": "awq", "bits": 4}});
+        let mode = json!({"quantization": {"group_size": 32, "bits": 4, "mode": "mxfp4"}});
+
+        assert_eq!(mlx_quantized_reason(&float), None);
+        assert_eq!(mlx_quantized_reason(&awq), None);
+        assert!(
+            mlx_quantized_reason(&mode)
+                .unwrap()
+                .contains("(mxfp4, 4 bits, groups of 32)")
+        );
     }
 
     #[test]

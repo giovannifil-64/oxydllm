@@ -620,6 +620,14 @@ pub fn pull(config: &PullConfig) -> anyhow::Result<()> {
         metadata_files.retain(|(f, _)| !f.ends_with(".safetensors"));
     }
 
+    if download_safetensors
+        && let Some(remote) =
+            crate::models::estimate::fetch_remote_config_json(&client, &config.repo_id, token)
+        && let Some(reason) = crate::models::parsers::hf_parser::mlx_quantized_reason(&remote)
+    {
+        anyhow::bail!("'{}' cannot be used: {reason}", config.repo_id);
+    }
+
     if download_safetensors && dest.exists() {
         if config.force {
             println!("Removing existing model at {}...", dest.display());

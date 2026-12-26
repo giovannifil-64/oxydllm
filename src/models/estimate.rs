@@ -425,7 +425,7 @@ fn estimate_remote(
     Ok(())
 }
 
-fn fetch_remote_config_json(
+pub(crate) fn fetch_remote_config_json(
     client: &reqwest::blocking::Client,
     repo_id: &str,
     token: Option<&str>,

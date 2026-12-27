@@ -1100,10 +1100,12 @@ template [[host_name("mpp_gemm_gptq8_staged")]] kernel void mpp_quant_kernel<8, 
 // One simdgroup per (batch·head, 32-row Q block). S = Q·Kᵀ runs on matmul2d
 // with a float cooperative-tensor destination; the online softmax keeps the
 // running row max/denominator in threadgroup scratch (indexed by the element
-// coordinates of the cooperative tensor); P and the V tile are staged in
-// threadgroup memory zero-padded to the static-K tile so P·V can accumulate
-// into the output cooperative tensor. Causal mask shifted by prefix_len,
-// GQA-native (no KV repeat).
+// coordinates of the cooperative tensor); P is staged in threadgroup memory
+// so P·V can accumulate into the output cooperative tensor, and V is read
+// where it lies. Only a key block short of the static-K tile, the last of a
+// prompt, has its V staged zero-padded to the tile: staging every block took
+// half the kernel's time. Causal mask shifted by prefix_len, GQA-native (no
+// KV repeat).
 
 // `kv_head_stride` is how far apart two KV heads sit, in elements. It is
 // t_kv * D for a packed tensor and larger for a view into a cache that holds
@@ -1234,9 +1236,11 @@ inline void mpp_fa_impl(
         for (uint i = lane; i < uint(FA_BR * FA_BC); i += 32u) {
             tg_p[i] = bfloat(0.0f);
         }
-        for (uint i = lane; i < uint(FA_BC * D); i += 32u) {
-            uint row = i / uint(D);
-            tg_v[i] = (int(row) < bc) ? vb[size_t(kv0) * D + i] : bfloat(0.0f);
+        if (bc < FA_BC) {
+            for (uint i = lane; i < uint(FA_BC * D); i += 32u) {
+                uint row = i / uint(D);
+                tg_v[i] = (int(row) < bc) ? vb[size_t(kv0) * D + i] : bfloat(0.0f);
+            }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1276,7 +1280,12 @@ inline void mpp_fa_impl(
                 oT[i] *= tg_a[idx[1]];
             }
         }
-        op_o.run(tP, tV, oT);
+        if (bc < FA_BC) {
+            op_o.run(tP, tV, oT);
+        } else {
+            auto tVk = tensor(vb + size_t(kv0) * D, dextents<int, 2>{D, FA_BC}, array<int, 2>{1, D});
+            op_o.run(tP, tVk, oT);
+        }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 

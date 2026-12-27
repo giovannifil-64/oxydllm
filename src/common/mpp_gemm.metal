@@ -549,22 +549,29 @@ constant uint32_t iq3s_grid[512] = {
 inline void put(threadgroup bfloat* out, float v) { *out = bfloat(v); }
 inline void put(thread float* out, float v) { *out = v; }
 
-template <typename Out>
-inline void dequant32(device const block_iq4_nl* blk, uint j0, Out out, uint stride) {
+// The IQ4 decoders read the sixteen values a nibble names from `kv`: the
+// constant table, or the copy of it `iq4_values` writes for the matvec.
+template <typename Out, typename Values>
+inline void dequant32(device const block_iq4_nl* blk, uint j0, Out out, uint stride, Values kv) {
     const float d = float(blk->d);
     for (uint c = 0; c < 4u; ++c) {
         const uchar4 b = ld4u(blk->qs + 4u * c);
         for (uint i = 0; i < 4u; ++i) {
             const uint lo = 4u * c + i;
             const uint hi = lo + 16u;
-            put(out + lo * stride, d * float(kvalues_iq4nl[b[i] & 0xFu]));
-            put(out + hi * stride, d * float(kvalues_iq4nl[b[i] >> 4]));
+            put(out + lo * stride, d * float(kv[b[i] & 0xFu]));
+            put(out + hi * stride, d * float(kv[b[i] >> 4]));
         }
     }
 }
 
 template <typename Out>
-inline void dequant32(device const block_iq4_xs* blk, uint j0, Out out, uint stride) {
+inline void dequant32(device const block_iq4_nl* blk, uint j0, Out out, uint stride) {
+    dequant32(blk, j0, out, stride, kvalues_iq4nl);
+}
+
+template <typename Out, typename Values>
+inline void dequant32(device const block_iq4_xs* blk, uint j0, Out out, uint stride, Values kv) {
     const float d = float(blk->d);
     const uint ib = j0 / 32u;
     const uint scales_h = uint(blk->scales_h);
@@ -577,10 +584,15 @@ inline void dequant32(device const block_iq4_xs* blk, uint j0, Out out, uint str
         for (uint i = 0; i < 4u; ++i) {
             const uint lo = 4u * c + i;
             const uint hi = lo + 16u;
-            put(out + lo * stride, dl * float(kvalues_iq4nl[b[i] & 0xFu]));
-            put(out + hi * stride, dl * float(kvalues_iq4nl[b[i] >> 4]));
+            put(out + lo * stride, dl * float(kv[b[i] & 0xFu]));
+            put(out + hi * stride, dl * float(kv[b[i] >> 4]));
         }
     }
+}
+
+template <typename Out>
+inline void dequant32(device const block_iq4_xs* blk, uint j0, Out out, uint stride) {
+    dequant32(blk, j0, out, stride, kvalues_iq4nl);
 }
 
 // IQ3_S: a span of 32 weights is four groups of eight; each group takes two
@@ -884,9 +896,26 @@ template [[host_name("mpp_gemm_iq3_s_staged_64x32")]] kernel void mpp_staged_ker
 template [[host_name("mpp_gemm_iq3_s_staged_32x32")]] kernel void mpp_staged_kernel<block_iq3_s, 32, 32, NARROW_BK>(device bfloat*, device block_iq3_s*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 template [[host_name("mpp_gemm_iq3_s_staged_256x32")]] kernel void mpp_staged_kernel<block_iq3_s, 256, 32, NARROW_BK>(device bfloat*, device block_iq3_s*, device bfloat*, constant MppQuantGemmParams&, uint2, uint);
 
-// Activation rows the matvec takes at once, and output rows per threadgroup.
+// Activation rows the matvec takes at once, and output rows per threadgroup:
+// one, a threadgroup of a single simdgroup, since the table of `iq4_values`
+// costs a larger threadgroup more than it saves.
 #define MV_MAX_M 8
-#define MV_ROWS 4
+#define MV_ROWS 1
+
+// The sixteen values an IQ4 nibble names, as floats in threadgroup memory,
+// where the matvec reads them: the lookup is what a decoded weight costs it,
+// and there it costs less than in the constant table. The values are the
+// table's, so the bits do not move.
+inline void iq4_values(threadgroup float* kv, uint lane) {
+    kv[lane & 15u] = float(kvalues_iq4nl[lane & 15u]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// A kind with no table of values decodes the same wherever `kv` points.
+template <typename Block, typename Out, typename Values>
+inline void dequant32(device const Block* blk, uint j0, Out out, uint stride, Values) {
+    dequant32(blk, j0, out, stride);
+}
 
 // One simdgroup per output row for a weight candle cannot serve: each lane
 // takes a span of thirty-two weights, decodes it into registers with the
@@ -900,6 +929,7 @@ inline void matvec_owned(
     device const Block* weight,
     device bfloat* d,
     constant MppQuantGemmParams& p,
+    threadgroup float* kv,
     uint tg, uint sg, uint lane)
 {
     const uint row = tg * MV_ROWS + sg;
@@ -919,7 +949,7 @@ inline void matvec_owned(
     }
     for (uint s = lane; s < spans; s += 32u) {
         float w[32];
-        dequant32(wrow + s / SPB, (s % SPB) * 32u, w, 1u);
+        dequant32(wrow + s / SPB, (s % SPB) * 32u, w, 1u, kv);
         device const bfloat4* xa = (device const bfloat4*)(a + s * 32u);
 #pragma clang loop unroll(full)
         for (uint r = 0; r < M; ++r) {
@@ -957,7 +987,9 @@ kernel void mpp_matvec_kernel(
     uint sg   [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    matvec_owned<BLOCK, M>(a, weight, d, p, tg, sg, lane);
+    threadgroup float kv[16];
+    iq4_values(kv, lane);
+    matvec_owned<BLOCK, M>(a, weight, d, p, kv, tg, sg, lane);
 }
 
 template [[host_name("mpp_mv_iq4_nl")]] kernel void mpp_matvec_kernel<block_iq4_nl, 1>(device const bfloat*, device const block_iq4_nl*, device bfloat*, constant MppQuantGemmParams&, uint, uint, uint);

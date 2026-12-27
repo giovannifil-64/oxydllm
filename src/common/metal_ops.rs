@@ -3381,7 +3381,7 @@ const MPP_MATVEC_MAX_M: usize = 8;
 
 /// Output rows one threadgroup of the owned matvec computes, one per
 /// simdgroup; must match `MV_ROWS` in the kernel source.
-const MPP_MATVEC_ROWS: usize = 4;
+const MPP_MATVEC_ROWS: usize = 1;
 
 /// Only a layout a kernel understands becomes a handle: every GGUF block
 /// quantization on a two-dimensional weight whose rows are whole blocks.

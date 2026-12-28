@@ -128,7 +128,7 @@ The following model families are not currently supported:
 - Mixtral (`MixtralForCausalLM`): uses `block_sparse_moe.experts.{e}.{w1,w2,w3}` tensor naming, not yet routed in the loader (the MoE infrastructure itself is in place via `Qwen3MoeForCausalLM` and `OlmoeForCausalLM`).
 - DeepSeek-V2/V3: Mixture-of-Experts plus Multi-head Latent Attention (MLA); MLA is not implemented yet.
 - GGUF MoE checkpoints: quant-per-expert tensor layout not yet wired, so `pull` refuses them from the header before downloading; safetensors MoE works.
-- Checkpoints quantized by MLX (the `-4bit`, `-8bit` and mixed repositories of `mlx-community` and LM Studio): their packing is not read yet, so `pull` refuses them from `config.json` before downloading (after 0.1.3, which fetches them and fails at load); the float MLX checkpoint or a GGUF of the same model loads.
+- Checkpoints quantized by MLX (the `-4bit`, `-8bit` and mixed repositories of `mlx-community` and LM Studio): their packing is not read yet, so `pull` refuses them from `config.json` before downloading (from 0.1.4; 0.1.3 and earlier fetch them and fail at load); the float MLX checkpoint or a GGUF of the same model loads.
 - Multimodal inference (vision+language) is not supported yet; text-only paths from some multimodal checkpoints may work.
 - Encoder-only models beyond the BERT/RoBERTa embedding family (e.g. ModernBERT-based granite-embedding r2)
 
@@ -229,7 +229,7 @@ Pick by architecture (the compute-capability table above maps each one to its GP
 - `oxydllm-linux-arm64-cuda-blackwell-desktop.tar.gz`: Blackwell Desktop (sm_121)
 
 ## Usage
-Download a model from HuggingFace using the `user/model` repo ID. For GGUF repos, an interactive prompt lists available quantizations and lets you pick one; variants already on disk are shown with a check mark and excluded from the numbered choices. Use `--variant Q4_K_M` to skip the prompt (a repository with two builds of one quantization lists them apart, as `Q4_K_M` and `UD-Q4_K_M`), `--token` for gated models (without it `pull` uses `HF_TOKEN`, then, after 0.1.3, the token saved by `huggingface-cli login`), and `--name` to save under a custom local name instead of the default `user/model` path. A download that stops, whether the machine slept, the network dropped or the process was killed, resumes from the bytes already on disk: a stalled connection is reopened on its own, and re-running the same `pull` after a shutdown picks up where it stopped. `--force` starts from zero.
+Download a model from HuggingFace using the `user/model` repo ID. For GGUF repos, an interactive prompt lists available quantizations and lets you pick one; variants already on disk are shown with a check mark and excluded from the numbered choices. Use `--variant Q4_K_M` to skip the prompt (a repository with two builds of one quantization lists them apart, as `Q4_K_M` and `UD-Q4_K_M`), `--token` for gated models (without it `pull` uses `HF_TOKEN`, then, from 0.1.4, the token saved by `huggingface-cli login`), and `--name` to save under a custom local name instead of the default `user/model` path. A download that stops, whether the machine slept, the network dropped or the process was killed, resumes from the bytes already on disk: a stalled connection is reopened on its own, and re-running the same `pull` after a shutdown picks up where it stopped. `--force` starts from zero.
 ```bash
 oxydllm pull Qwen/Qwen3-4B-GGUF
 oxydllm pull Qwen/Qwen3-4B-GGUF --variant Q4_K_M

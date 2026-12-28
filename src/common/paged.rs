@@ -410,6 +410,28 @@ fn detect_system_memory_bytes() -> Option<usize> {
     None
 }
 
+/// A zeroed tensor in a device buffer of exactly its own size.
+///
+/// On Metal `Tensor::zeros` draws from candle's buffer pool, which rounds
+/// every size up to a power of two, and the KV segments and the contiguous
+/// buffers are the largest things a model holds beside its weights. At a
+/// context of 8192 Phi-3.5-mini held 64 MiB for each 48 MiB segment and 64
+/// MiB for each 35 MiB buffer of a 4770-token prompt, gigabytes the ceiling
+/// its pool was granted never counted, and that prompt ran the device out of
+/// memory when earlier ones had grown the pool. A tensor moved from the CPU
+/// gets a buffer of its own length.
+fn zeros_exact<S: Into<candle_core::Shape>>(
+    shape: S,
+    dtype: DType,
+    device: &Device,
+) -> Result<Tensor> {
+    if device.is_metal() {
+        Tensor::zeros(shape, dtype, &Device::Cpu)?.to_device(device)
+    } else {
+        Tensor::zeros(shape, dtype, device)
+    }
+}
+
 enum KvPool {
     Full {
         segments_k: Vec<Tensor>,
@@ -681,8 +703,8 @@ impl BlockAllocator {
                 segments_v,
             } => {
                 let shape = (slots, self.n_kv_heads, self.head_dim);
-                let k = Tensor::zeros(shape, self.dtype, &self.device)?;
-                let v = Tensor::zeros(shape, self.dtype, &self.device)?;
+                let k = zeros_exact(shape, self.dtype, &self.device)?;
+                let v = zeros_exact(shape, self.dtype, &self.device)?;
                 segments_k.push(k);
                 segments_v.push(v);
             }
@@ -1202,6 +1224,7 @@ pub struct PagedKvCache {
     pending_writes: Vec<PendingBatch>,
     recurrent: Option<RecurrentState>,
     pool_writes: bool,
+    expected: usize,
 }
 
 impl PagedKvCache {
@@ -1231,6 +1254,29 @@ impl PagedKvCache {
             pending_writes: Vec::new(),
             recurrent: None,
             pool_writes: true,
+            expected: 0,
+        }
+    }
+
+    /// Tells the cache that `n` more tokens are about to be appended, in one
+    /// forward or in several, so the buffer the first of them takes holds them
+    /// all.
+    ///
+    /// A prompt prefilled in chunks otherwise outgrew its buffer chunk after
+    /// chunk, and each time every layer took a larger one, copied the tokens
+    /// across and gave the old one up, none of which the device got back
+    /// before the chunk ended: a prompt near 8000 tokens on Phi-3.5-mini held
+    /// ten gigabytes of buffers of which three were its keys and values.
+    pub fn expect_tokens(&mut self, n: usize) {
+        self.expected = self.table.num_tokens + n;
+    }
+
+    /// The tokens a new buffer is sized for: what the append needs or, on a
+    /// layer that keeps the whole sequence, what the prefill announced.
+    fn room_for(&self, keep: usize) -> usize {
+        match self.window {
+            Some(_) => keep,
+            None => keep.max(self.expected),
         }
     }
 
@@ -1252,7 +1298,7 @@ impl PagedKvCache {
         &mut self.recurrent
     }
 
-    /// Lock is released before `Tensor::zeros` so GPU alloc doesn't serialize with other layers.
+    /// Lock is released before the buffers are made so GPU alloc doesn't serialize with other layers.
     fn acquire_contig(&self, needed: usize) -> Result<(Tensor, Tensor, usize)> {
         if let Some(t) = self.allocator.lock().unwrap().take_contig_buffer(needed) {
             debug_assert!(t.2 >= needed);
@@ -1260,8 +1306,8 @@ impl PagedKvCache {
         }
         let cap = contig_buf_capacity(needed);
         let dims = (1, self.n_kv, cap, self.head_dim);
-        let k = Tensor::zeros(dims, self.dtype, &self.device)?;
-        let v = Tensor::zeros(dims, self.dtype, &self.device)?;
+        let k = zeros_exact(dims, self.dtype, &self.device)?;
+        let v = zeros_exact(dims, self.dtype, &self.device)?;
         Ok((k, v, cap))
     }
 
@@ -1290,6 +1336,12 @@ impl PagedKvCache {
     /// only when the live region reaches the end of the buffer, and folding it
     /// back to the front then costs one copy every few hundred tokens instead of
     /// one per token.
+    ///
+    /// A buffer the sequence has outgrown is retired and the device drained
+    /// at once. candle frees a buffer nothing uses only at a wait, and without
+    /// one the old buffer of every layer and the copy that moved its tokens
+    /// stayed until the step ended, beside the new ones: three times the keys
+    /// and values of a sequence at the step it grew.
     ///
     /// ## Errors
     /// Fails when the pool has no free block, or on a tensor operation.
@@ -1398,7 +1450,7 @@ impl PagedKvCache {
                     let (dst_k, dst_v, dst_cap, retired) = if keep <= cap && !onto_itself {
                         (k_buf.clone(), v_buf.clone(), cap, None)
                     } else {
-                        let (nk, nv, ncap) = self.acquire_contig(keep)?;
+                        let (nk, nv, ncap) = self.acquire_contig(self.room_for(keep))?;
                         (nk, nv, ncap, Some((k_buf, v_buf, cap)))
                     };
                     let (src_k, src_v) = retired
@@ -1433,6 +1485,7 @@ impl PagedKvCache {
                     dst_v.slice_set(&new_src_v, 2, from_old)?;
                     if let Some((k, v, c)) = retired {
                         self.release_contig(k, v, c);
+                        self.device.synchronize()?;
                     }
                     let _ = dst_cap;
                     self.contig_start = 0;
@@ -1442,7 +1495,7 @@ impl PagedKvCache {
                 }
             }
             (None, None) => {
-                let (k_buf, v_buf, _cap) = self.acquire_contig(keep)?;
+                let (k_buf, v_buf, _cap) = self.acquire_contig(self.room_for(keep))?;
 
                 if from_old > 0 {
                     let from_old = from_old.min(prev_tokens);
@@ -1634,6 +1687,7 @@ impl PagedKvCache {
         self.table.cached_slots.clear();
         self.contig_len = 0;
         self.contig_start = 0;
+        self.expected = 0;
     }
 
     pub fn prepopulate_block(&mut self, block_id: usize) {
@@ -2071,6 +2125,58 @@ mod tests {
                 "after appending {n} the cache must show the most recent tokens"
             );
         }
+    }
+
+    /// A KV segment and a contiguous buffer take from the device the bytes the
+    /// allocator counts for them.
+    ///
+    /// The slot here is 576 bytes, so no buffer of it is a power of two long:
+    /// drawn from candle's pool, which rounds every size up to one, a segment
+    /// of 46080 bytes held 65536 and the ceiling the pool was granted counted
+    /// only the first figure.
+    #[cfg(feature = "metal")]
+    #[test]
+    fn the_kv_buffers_take_the_bytes_the_allocator_counts() -> Result<()> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let held = |t: &Tensor| -> usize {
+            let (storage, _) = t.storage_and_layout();
+            match &*storage {
+                candle_core::Storage::Metal(m) => m.buffer().length(),
+                _ => unreachable!("the tensor is on Metal"),
+            }
+        };
+        const SLOT: usize = 3 * 96 * 2;
+        let alloc = BlockAllocator::growing(
+            PoolSpec {
+                max_blocks: 8,
+                segment_blocks: 5,
+                block_size: 16,
+                n_kv_heads: 3,
+                head_dim: 96,
+                dtype: DType::BF16,
+                quantizer: None,
+            },
+            &dev,
+        )?;
+        let KvPool::Full {
+            segments_k,
+            segments_v,
+        } = &alloc.pool
+        else {
+            unreachable!("no quantizer was asked for");
+        };
+        for segment in segments_k.iter().chain(segments_v) {
+            assert_eq!(held(segment), 5 * 16 * SLOT);
+        }
+        assert_eq!(alloc.pool_bytes(), 2 * 5 * 16 * SLOT);
+
+        let cache = PagedKvCache::new(Arc::new(Mutex::new(alloc)));
+        let (k, v, cap) = cache.acquire_contig(100)?;
+        assert_eq!(held(&k), cap * SLOT);
+        assert_eq!(held(&v), cap * SLOT);
+        Ok(())
     }
 
     /// Contract: on Metal, a single-KV-head windowed cache that folds its live
@@ -2646,6 +2752,34 @@ mod tests {
         let (back, _) = alloc.lock().unwrap().gather(&slots).unwrap();
         let back: Vec<f32> = back.flatten_all().unwrap().to_vec1().unwrap();
         assert_eq!(back, values, "every token of the run is in the pool");
+    }
+
+    /// A prefill that announced its length takes one buffer at its first
+    /// chunk and keeps it; one that did not outgrows a buffer at each chunk
+    /// and retires it.
+    #[test]
+    fn a_prefill_announced_keeps_one_buffer_for_all_its_chunks() -> Result<()> {
+        let dev = Device::Cpu;
+        let chunk = || -> Result<Tensor> { Tensor::zeros((1, 2, 1000, 4), DType::F32, &dev) };
+        let caps_of = |announced: bool| -> Result<(usize, usize)> {
+            let alloc = make_allocator(256, 16);
+            let mut cache = PagedKvCache::new(Arc::clone(&alloc));
+            if announced {
+                cache.expect_tokens(3000);
+            }
+            for _ in 0..3 {
+                cache.append(&chunk()?, &chunk()?)?;
+            }
+            let cap = cache.contig_k.as_ref().expect("three chunks in").dim(2)?;
+            Ok((cap, alloc.lock().unwrap().contig_pool_len()))
+        };
+        assert_eq!(caps_of(true)?, (contig_buf_capacity(3000), 0));
+        let (_, retired) = caps_of(false)?;
+        assert!(
+            retired > 0,
+            "the chunks fit the first buffer: nothing tested"
+        );
+        Ok(())
     }
 
     #[test]

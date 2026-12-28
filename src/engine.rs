@@ -559,6 +559,24 @@ fn build_batch_input(
     }
 }
 
+/// Drains the device so the buffers of the sequences that just left go back
+/// to it.
+///
+/// candle's Metal pool frees the buffers nothing uses only when a wait on the
+/// device succeeds, and the last step of a request is followed by none: a
+/// 3070-token prompt on Phi-3.5-mini left 1.4 GB idle until the next request
+/// came, and a step that failed for lack of memory left all it had taken, so
+/// every request after it failed as well. The wait that follows a failed
+/// command buffer reports that failure and frees nothing, hence the second.
+fn give_back_idle_buffers(device: &Device) {
+    if device.synchronize().is_ok() {
+        return;
+    }
+    if let Err(e) = device.synchronize() {
+        tracing::warn!(error = %e, "the device could not be drained after sequences left");
+    }
+}
+
 /// Runs the batch as one or more forwards and returns one logits row per
 /// sequence, in batch order.
 ///
@@ -589,6 +607,13 @@ fn run_forward_pass(
 
     let mut cache_guard = CacheRestoreGuard::new(scheduler, prefill_ids, decode_ids);
     let mut cache_slices = cache_guard.cache_slices();
+    for (caches, &n) in cache_slices
+        .iter_mut()
+        .zip(&token_counts)
+        .take(prefill_ids.len())
+    {
+        caches.iter_mut().for_each(|c| c.expect_tokens(n));
+    }
 
     let combined_result: Result<Tensor> = (|| {
         let mut rows: Vec<Tensor> = Vec::with_capacity(token_counts.len());
@@ -1128,6 +1153,9 @@ impl Engine {
 
         if batch.all_token_ids.is_empty() && !has_spec_work {
             let completed = scheduler.retire_finished();
+            if !completed.is_empty() {
+                give_back_idle_buffers(device);
+            }
             return Ok(StepOutput {
                 new_tokens: Vec::new(),
                 completed,
@@ -1190,6 +1218,9 @@ impl Engine {
         }
 
         let completed = scheduler.retire_finished();
+        if !completed.is_empty() {
+            give_back_idle_buffers(device);
+        }
         let prefix_cache_hits = prefill_infos
             .iter()
             .filter(|i| i.num_cached_blocks > 0)
@@ -1204,6 +1235,12 @@ impl Engine {
             prefix_cache_hits,
             prefix_cache_misses,
         })
+    }
+
+    /// Hands back to the device what the sequences aborted after a failed
+    /// step had taken; see [`give_back_idle_buffers`].
+    pub fn give_back_idle_buffers(&self) {
+        give_back_idle_buffers(&self.device);
     }
 
     /// Aborts every running sequence, freeing its KV blocks; returns their

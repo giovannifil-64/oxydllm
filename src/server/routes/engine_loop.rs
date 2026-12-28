@@ -882,6 +882,8 @@ pub fn engine_loop(
                             }
                         }
                     }
+                    let _gpu = gpu_lock.acquire();
+                    crate::gpu_lock::in_autorelease_pool(|| engine.give_back_idle_buffers());
                 }
             }
             metrics::QUEUE_DEPTH.set(engine.queue_depth() as f64);
